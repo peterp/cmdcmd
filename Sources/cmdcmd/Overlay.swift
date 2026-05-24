@@ -6,6 +6,7 @@ private func _AXUIElementGetWindow(_ axEl: AXUIElement, _ wid: UnsafeMutablePoin
 final class Overlay {
     private var window: NSWindow?
     private var view: OverlayView?
+    private var backgroundLayer: CALayer?
     private var visible = false
     private var allTiles: [Tile] = []
     private var tiles: [Tile] = []
@@ -174,25 +175,38 @@ final class Overlay {
         let w = window ?? makeWindow(frame: visibleFrame)
         window = w
         w.setFrame(visibleFrame, display: false)
-        if config.animations {
-            w.alphaValue = 0
-        } else {
-            w.alphaValue = 1
-        }
+        w.alphaValue = 1
         let tWindow = CFAbsoluteTimeGetCurrent()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         installTiles(candidates: candidates)
+        // Match each tile's z-order to its source window's WindowServer
+        // z-order (candidates[0] is front-most) so tiles overlap correctly
+        // at the start of show / end of dismiss instead of shuffling past
+        // each other mid-flight.
+        for (i, c) in candidates.enumerated() {
+            let z = CGFloat(candidates.count - i)
+            if let t = allTiles.first(where: { $0.window.windowID == c.windowID }) {
+                t.layer.zPosition = z
+            }
+        }
+        // Capture each tile's final grid frame, then teleport to its source
+        // window frame so animateShow can fly all tiles in Exposé-style.
+        let gridFrames = tiles.map { $0.layer.frame }
+        if config.animations {
+            backgroundLayer?.opacity = 0
+            for t in tiles {
+                let src = Self.contentLocalRect(forSourceCGFrame: t.window.frame, overlayWindow: w)
+                t.setFrame(src)
+            }
+        }
         CATransaction.commit()
         let tTiles = CFAbsoluteTimeGetCurrent()
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         if let v = view { w.makeFirstResponder(v) }
         let tFront = CFAbsoluteTimeGetCurrent()
-        if config.animations {
-            w.fadeInAndUp(distance: 0, duration: 0.10)
-        }
-        animateShowFromFocused(in: w)
+        animateShow(gridFrames: gridFrames)
         let tEnd = CFAbsoluteTimeGetCurrent()
         Log.debug(String(format: "render: filter=%.1f window=%.1f(new=%@) installTiles=%.1f orderFront+activate=%.1f animate=%.1f total=%.1f n=%d",
                          (tFilter - t0) * 1000,
@@ -258,8 +272,9 @@ final class Overlay {
         }
     }
 
-    private static let smoothEasing = CAMediaTimingFunction(controlPoints: 0.4, 0, 0.2, 1)
-    private static let pickDuration: Double = 0.16
+    private static let smoothEasing = CAMediaTimingFunction(controlPoints: 0.42, 0, 0.58, 1)
+    private static let showDuration: Double = 0.2
+    private static let dismissDuration: Double = 0.2
 
     private func suspendFrames() {
         for t in allTiles { t.suppressFrames = true }
@@ -272,33 +287,29 @@ final class Overlay {
         }
     }
 
-    private func animateShowFromFocused(in w: NSWindow) {
-        guard tiles.indices.contains(selectedIndex),
-              let bounds = w.contentView?.bounds, bounds.width > 0 else { return }
-        guard config.animations else { return }
-        let tile = tiles[selectedIndex]
-        let gridFrame = tile.layer.frame
-        let sourceFrame = Self.contentLocalRect(forSourceCGFrame: tile.window.frame, overlayWindow: w)
-
+    private func animateShow(gridFrames: [CGRect]) {
+        guard config.animations, !tiles.isEmpty, gridFrames.count == tiles.count else {
+            updateSelection()
+            return
+        }
         suspendFrames()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        tile.highlight = .none
-        tile.layer.zPosition = 1
-        tile.setFrame(sourceFrame)
-        CATransaction.commit()
+        // Make sure the teleport-to-source state from renderOverlay is on
+        // screen before we kick off the fly-in animation.
         CATransaction.flush()
 
         CATransaction.begin()
-        CATransaction.setAnimationDuration(Self.pickDuration)
+        CATransaction.setAnimationDuration(Self.showDuration)
         CATransaction.setAnimationTimingFunction(Self.smoothEasing)
-        tile.setFrame(gridFrame)
+        for (i, t) in tiles.enumerated() {
+            t.highlight = .none
+            t.setFrame(gridFrames[i])
+        }
+        backgroundLayer?.opacity = 1
         CATransaction.commit()
 
-        resumeFrames(after: Self.pickDuration)
+        resumeFrames(after: Self.showDuration)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pickDuration) { [weak self, weak tile] in
-            tile?.layer.zPosition = 0
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.showDuration) { [weak self] in
             self?.updateSelection()
         }
     }
@@ -636,9 +647,18 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
         isZoomed = false
         savedFrames = []
         let clearLayers = { [weak self] in
-            if let root = self?.window?.contentView?.layer {
-                root.sublayers?.forEach { $0.removeFromSuperlayer() }
+            guard let self else { return }
+            if let root = self.window?.contentView?.layer {
+                root.sublayers?.forEach { layer in
+                    if layer !== self.backgroundLayer { layer.removeFromSuperlayer() }
+                }
             }
+            // Reset the backdrop so the next show starts opaque again.
+            // pick() animates this to 0 and we never animate it back up.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.backgroundLayer?.opacity = 1
+            CATransaction.commit()
         }
         if animate, let w {
             w.fadeOutAndDown(distance: 0, duration: 0.10) { [weak self] in
@@ -721,30 +741,44 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
         }
         raiseAXWindow(pid: pid, windowID: windowID, title: title)
 
-        guard let w = window, let bounds = w.contentView?.bounds, config.animations else {
+        guard let w = window, config.animations else {
             hide(activatePrevious: false)
             isPicking = false
             return
         }
-        _ = bounds
         let targetFrame = Self.contentLocalRect(forSourceCGFrame: tile.window.frame, overlayWindow: w)
 
         suspendFrames()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         tile.highlight = .none
-        tile.layer.zPosition = 1
+        // Float above all other tiles during the flight regardless of
+        // their assigned z-order so the picked tile reads as "the one
+        // being activated."
+        tile.layer.zPosition = 1_000_000
         CATransaction.commit()
         CATransaction.flush()
 
+        // Every tile flies back to where its window actually lives, so no
+        // fades are needed — each one settles onto its own window. Only the
+        // backdrop fades out.
+        let bg = backgroundLayer
         CATransaction.begin()
-        CATransaction.setAnimationDuration(Self.pickDuration)
+        CATransaction.setAnimationDuration(Self.dismissDuration)
         CATransaction.setAnimationTimingFunction(Self.smoothEasing)
-        tile.setFrame(targetFrame)
+        for (i, t) in tiles.enumerated() {
+            let dest = (i == selectedIndex)
+                ? targetFrame
+                : Self.contentLocalRect(forSourceCGFrame: t.window.frame, overlayWindow: w)
+            t.setFrame(dest)
+        }
+        bg?.opacity = 0
         CATransaction.commit()
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pickDuration) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.dismissDuration) { [weak self] in
             guard let self else { return }
+            // Skip hide()'s own fadeOutAndDown — the backdrop is already gone.
+            self.window?.alphaValue = 0
             self.hide(activatePrevious: false)
             self.isPicking = false
         }
@@ -974,12 +1008,20 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
         )
         w.level = .floating
         w.isOpaque = false
-        w.backgroundColor = NSColor.black.withAlphaComponent(0.85)
-        w.isOpaque = false
+        // Backdrop lives on a dedicated CALayer (see backgroundLayer below)
+        // so dismiss can fade it independently of the selected tile.
+        w.backgroundColor = .clear
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         let v = OverlayView(frame: frame)
         v.wantsLayer = true
         v.layer?.backgroundColor = .clear
+
+        let bg = CALayer()
+        bg.backgroundColor = NSColor.black.withAlphaComponent(0.85).cgColor
+        bg.frame = v.bounds
+        bg.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        v.layer?.addSublayer(bg)
+        backgroundLayer = bg
         v.keymap = Keymap(overrides: config.bindings)
         v.onAction = { [weak self] action in self?.dispatch(action) }
         v.onSpaceDown = { [weak self] in self?.beginZoom() }
