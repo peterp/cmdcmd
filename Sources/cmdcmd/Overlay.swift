@@ -798,6 +798,16 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
                 ? targetFrame
                 : Self.contentLocalRect(forSourceCGFrame: t.window.frame, overlayWindow: w)
             t.setFrame(dest)
+            if i == selectedIndex {
+                // Animate a macOS-style window shadow onto the picked tile
+                // so the system's real drop shadow (which appears the moment
+                // activation runs) blends with what's already painted instead
+                // of popping in around the tile's edges.
+                t.layer.shadowColor = NSColor.black.cgColor
+                t.layer.shadowOpacity = 0.45
+                t.layer.shadowRadius = 22
+                t.layer.shadowOffset = CGSize(width: 0, height: -10)
+            }
         }
         bg?.opacity = 0
         CATransaction.commit()
