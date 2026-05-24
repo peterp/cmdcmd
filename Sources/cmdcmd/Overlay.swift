@@ -735,13 +735,12 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
         prevPickedWindowID = windowID
         isPicking = true
 
-        raiseAXWindow(pid: pid, windowID: windowID, title: title)
-        if let app = NSRunningApplication(processIdentifier: pid) {
-            app.activate()
-        }
-        raiseAXWindow(pid: pid, windowID: windowID, title: title)
-
         guard let w = window, config.animations else {
+            raiseAXWindow(pid: pid, windowID: windowID, title: title)
+            if let app = NSRunningApplication(processIdentifier: pid) {
+                app.activate()
+            }
+            raiseAXWindow(pid: pid, windowID: windowID, title: title)
             hide(activatePrevious: false)
             isPicking = false
             return
@@ -766,6 +765,34 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
         CATransaction.begin()
         CATransaction.setAnimationDuration(Self.dismissDuration)
         CATransaction.setAnimationTimingFunction(Self.smoothEasing)
+        // setCompletionBlock fires after the real final frame renders,
+        // not just `duration` ms after we kick the animation off, so we
+        // don't activate while the slide is still moving.
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self else { return }
+            // Settle: tiles are at their landing spots and the backdrop is
+            // invisible. Hold for a beat so the animation reads as "done"
+            // before any real-window reorder happens.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self else { return }
+                self.raiseAXWindow(pid: pid, windowID: windowID, title: title)
+                if let app = NSRunningApplication(processIdentifier: pid) {
+                    app.activate()
+                }
+                self.raiseAXWindow(pid: pid, windowID: windowID, title: title)
+                // Give WindowServer time to actually reorder before we drop
+                // the overlay; without this the pre-activation window order
+                // flashes through between hide() and activation taking
+                // effect.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    guard let self else { return }
+                    // Skip hide()'s fadeOutAndDown — backdrop is already gone.
+                    self.window?.alphaValue = 0
+                    self.hide(activatePrevious: false)
+                    self.isPicking = false
+                }
+            }
+        }
         for (i, t) in tiles.enumerated() {
             let dest = (i == selectedIndex)
                 ? targetFrame
@@ -774,14 +801,6 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
         }
         bg?.opacity = 0
         CATransaction.commit()
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.dismissDuration) { [weak self] in
-            guard let self else { return }
-            // Skip hide()'s own fadeOutAndDown — the backdrop is already gone.
-            self.window?.alphaValue = 0
-            self.hide(activatePrevious: false)
-            self.isPicking = false
-        }
     }
 
     private func raiseAXWindow(pid: pid_t, windowID: CGWindowID, title: String?) {
