@@ -755,6 +755,10 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
         // their assigned z-order so the picked tile reads as "the one
         // being activated."
         tile.layer.zPosition = 1_000_000
+        // Letter-mode dims non-matching tiles to 0.3 while the user types a
+        // prefix. Snap everyone back to full opacity before the dismiss so
+        // the fly-home animation matches the click path.
+        for t in allTiles { t.layer.opacity = 1.0 }
         CATransaction.commit()
         CATransaction.flush()
 
