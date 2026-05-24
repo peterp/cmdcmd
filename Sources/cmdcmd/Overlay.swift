@@ -278,13 +278,14 @@ final class Overlay {
         guard config.animations else { return }
         let tile = tiles[selectedIndex]
         let gridFrame = tile.layer.frame
+        let sourceFrame = Self.contentLocalRect(forSourceCGFrame: tile.window.frame, overlayWindow: w)
 
         suspendFrames()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         tile.highlight = .none
         tile.layer.zPosition = 1
-        tile.setFrame(bounds)
+        tile.setFrame(sourceFrame)
         CATransaction.commit()
         CATransaction.flush()
 
@@ -300,6 +301,23 @@ final class Overlay {
             tile?.layer.zPosition = 0
             self?.updateSelection()
         }
+    }
+
+    /// Convert a CGWindowList-style frame (top-left origin, anchored at the
+    /// primary display) into the overlay content view's local coordinate
+    /// space (bottom-left origin, relative to the overlay window).
+    private static func contentLocalRect(forSourceCGFrame cg: CGRect, overlayWindow w: NSWindow) -> CGRect {
+        guard let primary = NSScreen.screens.first else { return cg }
+        let primaryMaxY = primary.frame.maxY
+        let nsX = cg.origin.x
+        let nsY = primaryMaxY - cg.origin.y - cg.height
+        let winFrame = w.frame
+        return CGRect(
+            x: nsX - winFrame.origin.x,
+            y: nsY - winFrame.origin.y,
+            width: cg.width,
+            height: cg.height
+        )
     }
 
 private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) -> Bool {
@@ -708,6 +726,8 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
             isPicking = false
             return
         }
+        _ = bounds
+        let targetFrame = Self.contentLocalRect(forSourceCGFrame: tile.window.frame, overlayWindow: w)
 
         suspendFrames()
         CATransaction.begin()
@@ -720,9 +740,8 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
         CATransaction.begin()
         CATransaction.setAnimationDuration(Self.pickDuration)
         CATransaction.setAnimationTimingFunction(Self.smoothEasing)
-        tile.setFrame(bounds)
+        tile.setFrame(targetFrame)
         CATransaction.commit()
-        _ = w
 
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.pickDuration) { [weak self] in
             guard let self else { return }
