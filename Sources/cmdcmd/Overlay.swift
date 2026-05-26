@@ -273,8 +273,15 @@ final class Overlay {
     }
 
     private static let smoothEasing = CAMediaTimingFunction(controlPoints: 0.42, 0, 0.58, 1)
-    private static let showDuration: Double = 0.2
-    private static let dismissDuration: Double = 0.2
+    private static let baseShowDuration: TimeInterval = 0.2
+    private static let baseDismissDuration: TimeInterval = 0.2
+    private static let baseHideDuration: TimeInterval = 0.10
+    private static let baseLayoutDuration: TimeInterval = 0.18
+    private static let basePeekDuration: TimeInterval = 0.12
+
+    private func animationDuration(_ base: TimeInterval) -> TimeInterval {
+        base / config.animationSpeedOrDefault
+    }
 
     private func suspendFrames() {
         for t in allTiles { t.suppressFrames = true }
@@ -297,8 +304,9 @@ final class Overlay {
         // screen before we kick off the fly-in animation.
         CATransaction.flush()
 
+        let duration = animationDuration(Self.baseShowDuration)
         CATransaction.begin()
-        CATransaction.setAnimationDuration(Self.showDuration)
+        CATransaction.setAnimationDuration(duration)
         CATransaction.setAnimationTimingFunction(Self.smoothEasing)
         for (i, t) in tiles.enumerated() {
             t.highlight = .none
@@ -307,9 +315,9 @@ final class Overlay {
         backgroundLayer?.opacity = 1
         CATransaction.commit()
 
-        resumeFrames(after: Self.showDuration)
+        resumeFrames(after: duration)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.showDuration) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
             self?.updateSelection()
         }
     }
@@ -661,7 +669,7 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
             CATransaction.commit()
         }
         if animate, let w {
-            w.fadeOutAndDown(distance: 0, duration: 0.10) { [weak self] in
+            w.fadeOutAndDown(distance: 0, duration: animationDuration(Self.baseHideDuration)) { [weak self] in
                 guard let self else { return }
                 if !self.visible {
                     w.orderOut(nil)
@@ -767,7 +775,7 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
         // backdrop fades out.
         let bg = backgroundLayer
         CATransaction.begin()
-        CATransaction.setAnimationDuration(Self.dismissDuration)
+        CATransaction.setAnimationDuration(animationDuration(Self.baseDismissDuration))
         CATransaction.setAnimationTimingFunction(Self.smoothEasing)
         // setCompletionBlock fires after the real final frame renders,
         // not just `duration` ms after we kick the animation off, so we
@@ -946,12 +954,13 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
 
     private func layoutTilesAnimated() {
         let bounds = window?.contentView?.bounds ?? .zero
+        let duration = animationDuration(Self.baseLayoutDuration)
         suspendFrames()
         CATransaction.begin()
-        CATransaction.setAnimationDuration(0.18)
+        CATransaction.setAnimationDuration(duration)
         layoutTiles(in: bounds)
         CATransaction.commit()
-        resumeFrames(after: 0.18)
+        resumeFrames(after: duration)
     }
 
     private func beginZoom() {
@@ -972,9 +981,10 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
         }
         savedFrames = tiles.map { $0.layer.frame }
         isZoomed = true
+        let duration = animationDuration(Self.basePeekDuration)
         suspendFrames()
         CATransaction.begin()
-        CATransaction.setAnimationDuration(0.12)
+        CATransaction.setAnimationDuration(duration)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
         for (i, t) in tiles.enumerated() {
             if i == selectedIndex {
@@ -989,15 +999,16 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
             }
         }
         CATransaction.commit()
-        resumeFrames(after: 0.12)
+        resumeFrames(after: duration)
     }
 
     private func endZoom() {
         guard isZoomed else { return }
         isZoomed = false
+        let duration = animationDuration(Self.basePeekDuration)
         suspendFrames()
         CATransaction.begin()
-        CATransaction.setAnimationDuration(0.12)
+        CATransaction.setAnimationDuration(duration)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
         for (i, t) in tiles.enumerated() {
             if i < savedFrames.count { t.setFrame(savedFrames[i]) }
@@ -1009,7 +1020,7 @@ private static func windowMostlyOn(displayBounds: CGRect, window: WindowInfo) ->
             }
         }
         CATransaction.commit()
-        resumeFrames(after: 0.12)
+        resumeFrames(after: duration)
         savedFrames = []
     }
 
