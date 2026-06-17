@@ -58,6 +58,7 @@ final class Tile: NSObject {
     private let numberText: CATextLayer
     private let titlePill: CALayer
     private let titleText: CATextLayer
+    private let fallbackText: CATextLayer
     private let idleDot: CALayer
     private var lastSignificantChangeAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private(set) var isIdle: Bool = false
@@ -103,6 +104,17 @@ final class Tile: NSObject {
         dot.opacity = 0
         inner.addSublayer(dot)
 
+        let fallback = CATextLayer()
+        fallback.alignmentMode = .center
+        fallback.foregroundColor = NSColor.white.withAlphaComponent(0.72).cgColor
+        fallback.backgroundColor = NSColor.clear.cgColor
+        fallback.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        fallback.fontSize = 13
+        fallback.isWrapped = true
+        fallback.truncationMode = .end
+        fallback.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        inner.addSublayer(fallback)
+
         let chipText = CATextLayer()
         chipText.alignmentMode = .center
         chipText.foregroundColor = NSColor.white.cgColor
@@ -136,18 +148,26 @@ final class Tile: NSObject {
         self.numberText = chipText
         self.titlePill = pill
         self.titleText = pillText
+        self.fallbackText = fallback
         self.idleDot = dot
         // kCGWindowName needs Screen Recording on macOS 12.3+, which we no
         // longer ask for. Fall back to the owning-app name so the pill still
         // labels each tile.
         let rawTitle = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        self.windowTitle = rawTitle.isEmpty ? window.applicationName : rawTitle
+        let baseTitle = rawTitle.isEmpty ? window.applicationName : rawTitle
+        if let spaceLabel = window.spaceLabel, !window.isOnActiveSpace {
+            self.windowTitle = "\(baseTitle) · \(spaceLabel)"
+        } else {
+            self.windowTitle = baseTitle
+        }
+        fallback.string = self.windowTitle
         super.init()
 
         if let cached = Tile.cachedFrame(for: window.windowID) {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             inner.contents = cached
+            fallback.isHidden = true
             CATransaction.commit()
         }
     }
@@ -249,6 +269,8 @@ final class Tile: NSObject {
         let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         let lineHeight = ceil(font.ascender - font.descender)
         let textY = (badgeHeight - lineHeight) / 2
+
+        fallbackText.frame = rect.insetBy(dx: 16, dy: 36)
 
         let chipHidden = numberChip.isHidden
         let chipText = (currentLabel ?? "")
@@ -357,6 +379,7 @@ final class Tile: NSObject {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             self.content.contents = image
+            self.fallbackText.isHidden = true
             CATransaction.commit()
             self.hasRenderedFrame = true
             self.lastSignificantChangeAt = CFAbsoluteTimeGetCurrent()
@@ -385,6 +408,7 @@ final class Tile: NSObject {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 self.content.contents = image
+                self.fallbackText.isHidden = true
                 CATransaction.commit()
                 self.hasRenderedFrame = true
                 self.hasRenderedLiveFrame = true

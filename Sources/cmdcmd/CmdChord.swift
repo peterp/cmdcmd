@@ -1,16 +1,58 @@
 import AppKit
 import Carbon.HIToolbox
 
+private struct CmdChordStateMachine {
+    private var leftDown = false
+    private var rightDown = false
+    private var contaminated = false
+    private var fired = false
+
+    mutating func markContaminated() {
+        if leftDown || rightDown { contaminated = true }
+    }
+
+    mutating func handleFlags(keyCode: Int, flags: CGEventFlags) -> Bool {
+        let wasBothDown = leftDown && rightDown
+        let raw = flags.rawValue
+        switch keyCode {
+        case kVK_Command:
+            leftDown = raw & CGEventFlags.maskCommand.rawValue != 0 && raw & 0x8 != 0
+        case kVK_RightCommand:
+            rightDown = raw & CGEventFlags.maskCommand.rawValue != 0 && raw & 0x10 != 0
+        default:
+            return false
+        }
+
+        if !leftDown && !rightDown {
+            contaminated = false
+            fired = false
+            return false
+        }
+
+        // A clean chord may be repeated while one Command key stays held:
+        // both down -> exactly one down resets `fired`, so pressing the other
+        // Command again can toggle. If any normal key contaminated the chord,
+        // keep blocking until both Command keys are released.
+        let isExactlyOneDown = leftDown != rightDown
+        if wasBothDown && isExactlyOneDown && !contaminated {
+            fired = false
+        }
+
+        if leftDown && rightDown && !contaminated && !fired {
+            fired = true
+            return true
+        }
+        return false
+    }
+}
+
 /// Fires when both the left and right Command keys are held simultaneously,
 /// with no other key pressed during the chord.
 final class CmdChord {
     private var monitors: [Any] = []
     private var eventTap: CFMachPort?
     private var eventTapRunLoopSource: CFRunLoopSource?
-    private var leftDown = false
-    private var rightDown = false
-    private var contaminated = false
-    private var fired = false
+    private var state = CmdChordStateMachine()
     private let handler: () -> Void
 
     init(handler: @escaping () -> Void) {
@@ -78,7 +120,7 @@ final class CmdChord {
     }
 
     private func markContaminated() {
-        if leftDown || rightDown { contaminated = true }
+        state.markContaminated()
     }
 
     private func handleFlags(_ event: NSEvent) {
@@ -87,25 +129,51 @@ final class CmdChord {
     }
 
     private func handleFlags(keyCode: Int, flags: CGEventFlags) {
-        let raw = flags.rawValue
-        switch keyCode {
-        case kVK_Command:
-            leftDown = raw & CGEventFlags.maskCommand.rawValue != 0 && raw & 0x8 != 0
-        case kVK_RightCommand:
-            rightDown = raw & CGEventFlags.maskCommand.rawValue != 0 && raw & 0x10 != 0
-        default:
-            return
-        }
-
-        if !leftDown && !rightDown {
-            contaminated = false
-            fired = false
-            return
-        }
-
-        if leftDown && rightDown && !contaminated && !fired {
-            fired = true
+        if state.handleFlags(keyCode: keyCode, flags: flags) {
             DispatchQueue.main.async { self.handler() }
         }
+    }
+
+    static func selfTestFailures() -> [String] {
+        let left = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x8)
+        let right = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x10)
+        let both = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x8 | 0x10)
+        let none = CGEventFlags(rawValue: 0)
+        var failures: [String] = []
+
+        func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+            if !condition() { failures.append(message) }
+        }
+
+        do {
+            var s = CmdChordStateMachine()
+            expect(!s.handleFlags(keyCode: kVK_Command, flags: left), "left down alone fired")
+            expect(s.handleFlags(keyCode: kVK_RightCommand, flags: both), "left-held/right-tap did not fire")
+            expect(!s.handleFlags(keyCode: kVK_RightCommand, flags: left), "right release fired")
+            expect(s.handleFlags(keyCode: kVK_RightCommand, flags: both), "left-held second right-tap did not fire")
+        }
+
+        do {
+            var s = CmdChordStateMachine()
+            expect(!s.handleFlags(keyCode: kVK_RightCommand, flags: right), "right down alone fired")
+            expect(s.handleFlags(keyCode: kVK_Command, flags: both), "right-held/left-tap did not fire")
+            expect(!s.handleFlags(keyCode: kVK_Command, flags: right), "left release fired")
+            expect(s.handleFlags(keyCode: kVK_Command, flags: both), "right-held second left-tap did not fire")
+        }
+
+        do {
+            var s = CmdChordStateMachine()
+            expect(!s.handleFlags(keyCode: kVK_Command, flags: left), "contamination setup fired")
+            s.markContaminated()
+            expect(!s.handleFlags(keyCode: kVK_RightCommand, flags: both), "contaminated chord fired")
+            expect(!s.handleFlags(keyCode: kVK_RightCommand, flags: left), "contaminated right release fired")
+            expect(!s.handleFlags(keyCode: kVK_RightCommand, flags: both), "contaminated repeat fired before full release")
+            expect(!s.handleFlags(keyCode: kVK_RightCommand, flags: left), "contaminated repeat release fired")
+            expect(!s.handleFlags(keyCode: kVK_Command, flags: none), "full release fired")
+            expect(!s.handleFlags(keyCode: kVK_Command, flags: left), "clean restart left down fired")
+            expect(s.handleFlags(keyCode: kVK_RightCommand, flags: both), "clean chord after full release did not fire")
+        }
+
+        return failures
     }
 }

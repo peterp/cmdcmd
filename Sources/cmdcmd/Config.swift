@@ -11,6 +11,11 @@ enum TilePicks: String, Codable, CaseIterable {
     case letters
 }
 
+enum WindowScope: String, Codable, CaseIterable {
+    case currentSpace = "current-space"
+    case allSpaces = "all-spaces"
+}
+
 struct Config: Codable {
     var animations: Bool
     var animationSpeed: Double?
@@ -21,6 +26,7 @@ struct Config: Codable {
     var letterJump: Bool?
     var usageOrdering: Bool?
     var tilePicks: TilePicks?
+    var windowScope: String?
 
     var animationSpeedOrDefault: Double {
         guard let animationSpeed, animationSpeed.isFinite else { return 1.0 }
@@ -32,8 +38,9 @@ struct Config: Codable {
     var letterJumpEnabled: Bool { letterJump ?? true }
     var usageOrderingEnabled: Bool { usageOrdering ?? false }
     var tilePicksMode: TilePicks { tilePicks ?? .letters }
+    var windowScopeMode: WindowScope { WindowScope(rawValue: windowScope ?? "") ?? .currentSpace }
 
-    static let `default` = Config(animations: true, animationSpeed: nil, trigger: nil, bindings: [:], livePreviews: nil, displayMode: nil, letterJump: nil, usageOrdering: nil, tilePicks: nil)
+    static let `default` = Config(animations: true, animationSpeed: nil, trigger: nil, bindings: [:], livePreviews: nil, displayMode: nil, letterJump: nil, usageOrdering: nil, tilePicks: nil, windowScope: nil)
 
     static var fileURL: URL {
         URL(fileURLWithPath: NSHomeDirectory())
@@ -369,6 +376,10 @@ struct Config: Codable {
         lines.append("  // Live tile previews. Set to false for static screenshots only —")
         lines.append("  // faster and lighter, especially with many windows open.")
         lines.append("  \"livePreviews\": true,")
+        lines.append("")
+        lines.append("  // Which windows to show: \"current-space\" keeps existing behavior;")
+        lines.append("  // \"all-spaces\" also includes windows from other macOS Spaces.")
+        lines.append("  \"windowScope\": \"current-space\",")
         lines.append("")
         lines.append("  // What summons the overlay. \"cmd-cmd\" is the both-Command-keys chord.")
         lines.append("  // Anything else is a normal hotkey: \"cmd+shift+space\", \"f13\", etc.")
