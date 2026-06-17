@@ -15,6 +15,12 @@ func CGSGetActiveSpace(_ cid: CGSConnectionID) -> CGSSpaceID
 @_silgen_name("CGSCopySpacesForWindows")
 func CGSCopySpacesForWindows(_ cid: CGSConnectionID, _ mask: Int32, _ windows: CFArray) -> CFArray
 
+@_silgen_name("CGSCopyWindowsWithOptionsAndTags")
+func CGSCopyWindowsWithOptionsAndTags(_ cid: CGSConnectionID, _ owner: UInt32, _ spaces: CFArray, _ options: UInt32, _ setTags: UnsafePointer<UInt64>?, _ clearTags: UnsafePointer<UInt64>?) -> CFArray?
+
+@_silgen_name("CGSManagedDisplaySetCurrentSpace")
+func CGSManagedDisplaySetCurrentSpace(_ cid: CGSConnectionID, _ displayUUID: CFString, _ spaceID: CGSSpaceID) -> CGError
+
 enum SpaceType: Int {
     case user = 0
     case fullscreen = 4
@@ -103,7 +109,67 @@ final class SpaceTracker {
         CGSGetActiveSpace(cid)
     }
 
-    private func spacesForWindows(_ ids: [CGWindowID]) -> [CGWindowID: CGSSpaceID] {
+    func windowIDsBySpace() -> [(windowID: CGWindowID, spaceID: CGSSpaceID)] {
+        var result: [(windowID: CGWindowID, spaceID: CGSSpaceID)] = []
+        var seen: Set<CGWindowID> = []
+        for space in spaces() where space.type != .system {
+            var setTags: UInt64 = 0
+            var clearTags: UInt64 = 0
+            let ids = CGSCopyWindowsWithOptionsAndTags(
+                cid,
+                0,
+                [NSNumber(value: space.id)] as CFArray,
+                0,
+                &setTags,
+                &clearTags
+            ) as? [NSNumber] ?? []
+            for n in ids {
+                let id = CGWindowID(n.uint32Value)
+                guard !seen.contains(id) else { continue }
+                seen.insert(id)
+                result.append((windowID: id, spaceID: space.id))
+            }
+        }
+        return result
+    }
+
+    func spaceLabels() -> [CGSSpaceID: String] {
+        var labels: [CGSSpaceID: String] = [:]
+        var desktopByDisplay: [String: Int] = [:]
+        var fullscreenCount = 0
+        var tiledCount = 0
+        for space in spaces() {
+            switch space.type {
+            case .user:
+                let next = (desktopByDisplay[space.displayUUID] ?? 0) + 1
+                desktopByDisplay[space.displayUUID] = next
+                labels[space.id] = "Desktop \(next)"
+            case .fullscreen:
+                fullscreenCount += 1
+                labels[space.id] = "Fullscreen \(fullscreenCount)"
+            case .tiled:
+                tiledCount += 1
+                labels[space.id] = "Tiled \(tiledCount)"
+            case .system:
+                labels[space.id] = "System"
+            }
+        }
+        return labels
+    }
+
+    @discardableResult
+    func activateSpace(_ id: CGSSpaceID) -> Bool {
+        guard let space = spaces().first(where: { $0.id == id }) else { return false }
+        let err = CGSManagedDisplaySetCurrentSpace(cid, space.displayUUID as CFString, id)
+        if err != .success {
+            Log.write("space switch failed id=\(id) display=\(space.displayUUID) err=\(err.rawValue)")
+            return false
+        }
+        Log.write("space switch requested id=\(id) display=\(space.displayUUID)")
+        return true
+    }
+
+    func spacesForWindows(_ ids: [CGWindowID]) -> [CGWindowID: CGSSpaceID] {
         guard !ids.isEmpty else { return [:] }
         let arr = ids.map { NSNumber(value: $0) } as CFArray
         let result = CGSCopySpacesForWindows(cid, 0x7, arr)

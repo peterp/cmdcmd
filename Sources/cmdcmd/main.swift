@@ -3,6 +3,15 @@ import CoreGraphics
 import Sparkle
 
 let args = CommandLine.arguments
+if args.contains("--self-test-cmd-chord") {
+    let failures = CmdChord.selfTestFailures()
+    if failures.isEmpty {
+        print("cmd chord self-test passed")
+        exit(0)
+    }
+    FileHandle.standardError.write(Data(("cmd chord self-test failed:\n" + failures.map { "- \($0)" }.joined(separator: "\n") + "\n").utf8))
+    exit(1)
+}
 if let i = args.firstIndex(of: "--render-iconset"), i + 1 < args.count {
     let url = URL(fileURLWithPath: args[i + 1])
     do {

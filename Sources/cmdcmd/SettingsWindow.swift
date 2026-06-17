@@ -11,7 +11,7 @@ final class SettingsWindowController: NSWindowController {
     init(config: Config) {
         model = SettingsModel(config: config)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 680),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 740),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -34,6 +34,7 @@ private final class SettingsModel: ObservableObject {
     @Published var letterJump: Bool { didSet { save() } }
     @Published var usageOrdering: Bool { didSet { save() } }
     @Published var tilePicks: TilePicks { didSet { save() } }
+    @Published var windowScope: WindowScope { didSet { save() } }
     private var base: Config
     @Published var status: String = ""
     var onSave: ((Config) -> Void)?
@@ -46,6 +47,7 @@ private final class SettingsModel: ObservableObject {
         letterJump = config.letterJumpEnabled
         usageOrdering = config.usageOrderingEnabled
         tilePicks = config.tilePicksMode
+        windowScope = config.windowScopeMode
         base = config
     }
 
@@ -58,11 +60,13 @@ private final class SettingsModel: ObservableObject {
         config.letterJump = letterJump
         config.usageOrdering = usageOrdering
         config.tilePicks = tilePicks
+        config.windowScope = windowScope.rawValue
         do {
             try Config.patchOnDisk([
                 ("animations", animations ? "true" : "false"),
                 ("animationSpeed", jsonNumber(animationSpeed)),
                 ("livePreviews", livePreviews ? "true" : "false"),
+                ("windowScope", "\"\(windowScope.rawValue)\""),
                 ("displayMode", "\"\(displayMode.rawValue)\""),
                 ("letterJump", letterJump ? "true" : "false"),
                 ("usageOrdering", usageOrdering ? "true" : "false"),
@@ -165,6 +169,19 @@ private struct SettingsRootView: View {
             .toggleStyle(.switch)
 
             VStack(alignment: .leading, spacing: 6) {
+                Text("Window scope").font(.system(size: 13, weight: .medium))
+                Picker("", selection: $model.windowScope) {
+                    Text("Current Space").tag(WindowScope.currentSpace)
+                    Text("All Spaces").tag(WindowScope.allSpaces)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                Text("All Spaces includes windows from other macOS desktops when WindowServer exposes them.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
                 Text("Tile labels").font(.system(size: 13, weight: .medium))
                 Picker("", selection: $model.tilePicks) {
                     Text("Numbers (1–9)").tag(TilePicks.numbers)
@@ -203,6 +220,6 @@ private struct SettingsRootView: View {
             }
         }
         .padding(24)
-        .frame(minWidth: 420, minHeight: 640)
+        .frame(minWidth: 420, minHeight: 700)
     }
 }
