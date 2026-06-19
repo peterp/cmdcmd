@@ -1,3 +1,7 @@
+## v0.5.0 — 2026-06-19
+
+Add an All Spaces window scope, and make repeated Command-key chords trigger reliably.
+
 ## v0.4.1 — 2026-05-26
 
 Animate overlay tiles between their grid positions and each window's real screen frame for smoother show and dismiss transitions.

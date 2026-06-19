@@ -6,15 +6,15 @@
         <description>cmdcmd updates</description>
         <language>en</language>
         <item>
-            <title>v0.4.1</title>
-            <sparkle:version>16</sparkle:version>
-            <sparkle:shortVersionString>0.4.1</sparkle:shortVersionString>
+            <title>v0.5.0</title>
+            <sparkle:version>17</sparkle:version>
+            <sparkle:shortVersionString>0.5.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <description><![CDATA[<p>Animate overlay tiles between their grid positions and each window's real screen frame for smoother show and dismiss transitions.<br><br>Thanks to Eric Clemmons for the animation work.</p><p>Add Homebrew tap install support.</p><p>Add an animationSpeed config option and Settings slider to adjust overlay animation speed.</p>]]></description>
-            <pubDate>Tue, 26 May 2026 21:49:05 +0000</pubDate>
-            <enclosure url="https://github.com/peterp/cmdcmd/releases/download/v0.4.1/cmdcmd.zip"
-                       sparkle:edSignature="rlDeDJmmZjam2c+CvSeEhyLYxbxOSrdo+BGjTe3o0yNriLxJYO/elTSZD6d9woj/S89kLGCygI33miER91wqDg=="
-                       length="1692773"
+            <description><![CDATA[<p>Add an All Spaces window scope, and make repeated Command-key chords trigger reliably.</p>]]></description>
+            <pubDate>Fri, 19 Jun 2026 09:16:06 +0000</pubDate>
+            <enclosure url="https://github.com/peterp/cmdcmd/releases/download/v0.5.0/cmdcmd.zip"
+                       sparkle:edSignature="mBQL5I0bcGvlgn39wzJFzp3QRQt6C+P1VPC05kkdSJNj+8rzpZhhvXfG6GlTzeXJqnTCZhc1JqbwzKJwnofvAg=="
+                       length="1747228"
                        type="application/octet-stream" />
         </item>
     </channel>
