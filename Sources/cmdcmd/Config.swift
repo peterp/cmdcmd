@@ -16,12 +16,20 @@ enum WindowScope: String, Codable, CaseIterable {
     case allSpaces = "all-spaces"
 }
 
+enum PreviewQuality: String, Codable, CaseIterable {
+    case efficient
+    case balanced
+    case sharp
+}
+
 struct Config: Codable {
     var animations: Bool
     var animationSpeed: Double?
     var trigger: String?
     var bindings: [String: Action]
     var livePreviews: Bool?
+    var trackpadSwipe: Bool?
+    var previewQuality: String?
     var displayMode: DisplayMode?
     var letterJump: Bool?
     var usageOrdering: Bool?
@@ -34,13 +42,15 @@ struct Config: Codable {
     }
     var triggerSpec: String { trigger ?? "cmd-cmd" }
     var livePreviewsEnabled: Bool { livePreviews ?? true }
+    var trackpadSwipeEnabled: Bool { trackpadSwipe ?? true }
+    var previewQualityMode: PreviewQuality { PreviewQuality(rawValue: previewQuality ?? "") ?? .balanced }
     var displayModeOrDefault: DisplayMode { displayMode ?? .dock }
     var letterJumpEnabled: Bool { letterJump ?? true }
     var usageOrderingEnabled: Bool { usageOrdering ?? false }
     var tilePicksMode: TilePicks { tilePicks ?? .letters }
     var windowScopeMode: WindowScope { WindowScope(rawValue: windowScope ?? "") ?? .currentSpace }
 
-    static let `default` = Config(animations: true, animationSpeed: nil, trigger: nil, bindings: [:], livePreviews: nil, displayMode: nil, letterJump: nil, usageOrdering: nil, tilePicks: nil, windowScope: nil)
+    static let `default` = Config(animations: true, animationSpeed: nil, trigger: nil, bindings: [:], livePreviews: nil, trackpadSwipe: nil, previewQuality: nil, displayMode: nil, letterJump: nil, usageOrdering: nil, tilePicks: nil, windowScope: nil)
 
     static var fileURL: URL {
         URL(fileURLWithPath: NSHomeDirectory())
@@ -376,6 +386,16 @@ struct Config: Codable {
         lines.append("  // Live tile previews. Set to false for static screenshots only —")
         lines.append("  // faster and lighter, especially with many windows open.")
         lines.append("  \"livePreviews\": true,")
+        lines.append("")
+        lines.append("  // Built-in three-finger trackpad swipe gestures. If macOS also uses")
+        lines.append("  // three-finger swipes for Mission Control / App Exposé, disable those")
+        lines.append("  // system gestures or turn this off.")
+        lines.append("  \"trackpadSwipe\": true,")
+        lines.append("")
+        lines.append("  // Preview capture quality: \"efficient\" uses nominal-resolution captures;")
+        lines.append("  // \"balanced\" switches to Retina only when you pick, click, peek,")
+        lines.append("  // or pop a tile; \"sharp\" asks for Retina captures for every tile.")
+        lines.append("  \"previewQuality\": \"balanced\",")
         lines.append("")
         lines.append("  // Which windows to show: \"current-space\" keeps existing behavior;")
         lines.append("  // \"all-spaces\" also includes windows from other macOS Spaces.")

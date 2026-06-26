@@ -48,11 +48,23 @@ final class SkyLightCapture: @unchecked Sendable {
 
     /// One-shot capture of a single window. Returns nil if the WindowServer
     /// produces no image (e.g. window minimized, gone, or wrong CGS state).
-    func captureImage(windowID: CGWindowID) -> CGImage? {
+    ///
+    /// `bestResolution` asks WindowServer for the backing-store-sized image
+    /// instead of forcing nominal/logical resolution. On Retina displays this
+    /// can be ~2x width/height (4x pixels). Some macOS/SkyLight combinations
+    /// may reject the higher-resolution option, so callers should tolerate nil
+    /// and fall back to nominal capture.
+    func captureImage(windowID: CGWindowID, bestResolution: Bool = false) -> CGImage? {
+        let opts = Self.kCGSCaptureIgnoreGlobalClipShape |
+            (bestResolution ? 0 : Self.kCGSCaptureNominalResolution)
+        return captureImage(windowID: windowID, options: opts)
+            ?? (bestResolution ? captureImage(windowID: windowID, options: Self.kCGSCaptureNominalResolution | Self.kCGSCaptureIgnoreGlobalClipShape) : nil)
+    }
+
+    private func captureImage(windowID: CGWindowID, options: UInt32) -> CGImage? {
         var wid: UInt32 = windowID
-        let opts = Self.kCGSCaptureNominalResolution | Self.kCGSCaptureIgnoreGlobalClipShape
         guard let unmanaged = withUnsafePointer(to: &wid, { ptr in
-            captureWindowList(cid, ptr, 1, opts)
+            captureWindowList(cid, ptr, 1, options)
         }) else {
             return nil
         }

@@ -14,6 +14,7 @@ final class Overlay {
     private var windowsByDisplay: [String: NSWindow] = [:]
     private var backgroundLayersByDisplay: [String: CALayer] = [:]
     private var visible = false
+    private var ignoreResignUntil: CFAbsoluteTime = 0
     private var allTiles: [Tile] = []
     private var tiles: [Tile] = []
     private var gridCols: Int = 1
@@ -28,6 +29,20 @@ final class Overlay {
     private var preferredSelection: PreferredSelection?
     private var returnFocus: PreferredSelection?
     private var dragState: DragState?
+    private var firstTapFallbackArmed = false
+    private var pendingTapPick: DispatchWorkItem?
+    private var backgroundTapPickArmed = false
+    private var backgroundTapStartPoint: CGPoint?
+    private var swipeGesture: SwipeGestureState?
+    private var interactiveFrames: [InteractiveFrame] = []
+    private var interactiveProgress: CGFloat = 1
+    private var interactiveFinishTargetVisible: Bool?
+    private var interactiveFinishShouldPick = false
+    private var isInteractiveTransition = false
+    private var interactivePickFrames: [InteractivePickFrame] = []
+    private var interactivePickProgress: CGFloat = 0
+    private var interactivePickIndex: Int?
+    private var isInteractivePickTransition = false
     private var lastLetterJump: String?
     private let tracker: SpaceTracker
     private var config: Config
@@ -38,18 +53,53 @@ final class Overlay {
         if config.tilePicksMode != .letters {
             pickBuffer = ""
         }
+        applyPreviewQuality()
     }
 
     private var displayKey: String = "main"
     private var activeScreen: NSScreen?
 
+    private enum InputMode {
+        // Keyboard is binary: key presses immediately show/pick/dismiss the
+        // highlighted tile. No fractional thresholds apply in this mode.
+        case keyboard
+        // Gesture is analog: three-finger swipes scrub the animation and use
+        // thresholds before committing. Mouse/tap input also uses this mode.
+        case gesture
+    }
+
     private var paneColors: [CGWindowID: String] = [:]
+    private var inputMode: InputMode = .keyboard
 
     private struct DragState {
         var index: Int
         var offset: CGPoint
         var startPoint: CGPoint
         var moved: Bool
+    }
+
+    private struct InteractiveFrame {
+        let tile: Tile
+        let source: CGRect
+        let grid: CGRect
+    }
+
+    private struct InteractivePickFrame {
+        let tile: Tile
+        let start: CGRect
+        let end: CGRect
+        let startOpacity: Float
+        let endOpacity: Float
+        let selected: Bool
+    }
+
+    private struct SwipeGestureState {
+        let startedVisible: Bool
+        var progress: CGFloat
+        var interactiveStarted: Bool
+        var rejected: Bool
+        var pickIndex: Int?
+        var preactivatedPick: Bool
     }
 
     private struct PreferredSelection {
@@ -85,6 +135,7 @@ final class Overlay {
     private var workspaceObserver: NSObjectProtocol?
     private var appActivationObserver: NSObjectProtocol?
     private var activeSpaceObserver: NSObjectProtocol?
+    private var clickInterceptor: MouseClickInterceptor?
     private var activityTimer: Timer?
     private let search = SearchField()
     private var searchQuery: String = ""
@@ -121,12 +172,16 @@ final class Overlay {
     init(tracker: SpaceTracker, config: Config) {
         self.tracker = tracker
         self.config = config
+        clickInterceptor = MouseClickInterceptor { [weak self] type, location in
+            self?.handleInterceptedMouseEvent(type: type, cgLocation: location)
+        }
         workspaceObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             guard let self, self.visible, !self.isPicking else { return }
+            guard CFAbsoluteTimeGetCurrent() >= self.ignoreResignUntil else { return }
             // In all-spaces mode the overlay intentionally follows Space
             // switches, so don't dismiss just because macOS briefly changes
             // focus while moving between desktops.
@@ -165,18 +220,538 @@ final class Overlay {
         }
     }
 
+    func enterKeyboardMode() {
+        inputMode = .keyboard
+    }
+
     func toggle() {
+        inputMode = .keyboard
         if visible {
             if NSApp.isActive {
                 dismiss()
             } else {
-                NSApp.activate(ignoringOtherApps: true)
-                window?.makeKeyAndOrderFront(nil)
-                if let v = view { window?.makeFirstResponder(v) }
+                focusOverlayWindow()
             }
         } else {
             show()
         }
+    }
+
+    func showFromExternalTrigger() {
+        inputMode = .keyboard
+        ignoreResignBriefly()
+        if visible {
+            focusOverlayWindow()
+        } else {
+            show()
+        }
+    }
+
+    func hideFromExternalTrigger() {
+        inputMode = .keyboard
+        guard visible, !isPicking else { return }
+        InputInertiaShield.shared.suppress(for: 0.75)
+        hide()
+    }
+
+    func performExternalAction(_ action: Action) {
+        inputMode = .keyboard
+        ignoreResignBriefly()
+        if visible {
+            focusOverlayWindow()
+            dispatch(action)
+        } else {
+            show()
+        }
+    }
+
+    func handleTrackpadSwipe(_ event: TrackpadSwipeEvent) {
+        guard !isPicking else { return }
+        let fullTravel: CGFloat = 0.34
+        let deadZone: CGFloat = 0.025
+        let swipeCommitFraction: CGFloat = 0.33
+        let swipeUpActivationFraction: CGFloat = 0.08
+
+        switch event.phase {
+        case .began:
+            inputMode = .gesture
+            swipeGesture = SwipeGestureState(
+                startedVisible: visible,
+                progress: visible ? 1 : 0,
+                interactiveStarted: false,
+                rejected: false,
+                pickIndex: nil,
+                preactivatedPick: false
+            )
+        case .changed:
+            guard var gesture = swipeGesture else { return }
+            if !gesture.interactiveStarted,
+               abs(event.deltaX) > max(0.08, abs(event.deltaY) * 1.35) {
+                gesture.rejected = true
+                swipeGesture = gesture
+                return
+            }
+            guard !gesture.rejected else { return }
+
+            if gesture.startedVisible {
+                let progress = Self.clamp01(1 + (event.deltaY / fullTravel))
+                gesture.progress = progress
+                if progress < 1 - deadZone {
+                    InputInertiaShield.shared.suppress(for: 0.35)
+                }
+
+                if !gesture.interactiveStarted, progress < 1 - deadZone {
+                    gesture.interactiveStarted = beginInteractiveVisibilityTransition(progress: progress)
+                }
+                if gesture.interactiveStarted {
+                    updateInteractiveVisibilityTransition(progress: progress)
+                }
+            } else {
+                let progress = Self.clamp01(event.deltaY / fullTravel)
+                gesture.progress = progress
+
+                if !gesture.interactiveStarted, progress >= swipeUpActivationFraction {
+                    gesture.interactiveStarted = beginInteractiveVisibilityTransition(progress: progress)
+                }
+                if gesture.interactiveStarted {
+                    updateInteractiveVisibilityTransition(progress: progress)
+                }
+            }
+            swipeGesture = gesture
+        case .ended, .cancelled:
+            guard let gesture = swipeGesture else { return }
+            swipeGesture = nil
+            if gesture.interactiveStarted {
+                // Swipe gestures commit once they cross 33% of the full
+                // travel: swipe up opens, swipe down returns to the original
+                // focused window. Reversing back across that line before
+                // lifting cancels the commit.
+                if gesture.startedVisible {
+                    let swipeDownFraction = 1 - gesture.progress
+                    let shouldHide = event.phase == .ended && swipeDownFraction >= swipeCommitFraction
+                    finishInteractiveVisibilityTransition(visible: !shouldHide)
+                } else {
+                    let shouldShow = event.phase == .ended && gesture.progress >= swipeCommitFraction
+                    finishInteractiveVisibilityTransition(visible: shouldShow)
+                }
+            } else if !gesture.rejected, event.phase == .ended {
+                if gesture.startedVisible, (-event.deltaY / fullTravel) >= swipeCommitFraction {
+                    hideFromExternalTrigger()
+                } else if !gesture.startedVisible, (event.deltaY / fullTravel) >= swipeCommitFraction {
+                    showFromExternalTrigger()
+                }
+            }
+        case .tap:
+            pickFromTrackpadTap()
+        }
+    }
+
+    private func pickFromTrackpadTap() {
+        guard visible, !isPicking else { return }
+        inputMode = .gesture
+        cancelPendingTapPick()
+        backgroundTapPickArmed = false
+        backgroundTapStartPoint = nil
+
+        if selectTileUnderCursorIfPresent() {
+            firstTapFallbackArmed = false
+            pick()
+            return
+        }
+
+        if firstTapFallbackArmed, tiles.indices.contains(selectedIndex) {
+            firstTapFallbackArmed = false
+            pick()
+        }
+    }
+
+    @discardableResult
+    private func selectTileUnderCursorIfPresent() -> Bool {
+        guard let idx = tileIndexUnderCursor() else { return false }
+        selectedIndex = idx
+        updateSelection()
+        return true
+    }
+
+    private func tileIndexUnderCursor() -> Int? {
+        let screenPoint = NSEvent.mouseLocation
+        let candidates = windowsByDisplay.isEmpty
+            ? window.map { [$0] } ?? []
+            : Array(windowsByDisplay.values)
+        guard let targetWindow = candidates.first(where: { $0.frame.contains(screenPoint) }) ?? window else { return nil }
+        let point = CGPoint(
+            x: screenPoint.x - targetWindow.frame.minX,
+            y: screenPoint.y - targetWindow.frame.minY
+        )
+        return tiles.firstIndex(where: { tileContainsPoint($0, point: point) })
+    }
+
+    private func preactivateInteractiveSwipePick(index: Int?) {
+        guard visible, !isPicking else { return }
+        let resolvedIndex = index.flatMap { tiles.indices.contains($0) ? $0 : nil }
+            ?? (tiles.indices.contains(selectedIndex) ? selectedIndex : nil)
+        guard let resolvedIndex else { return }
+        selectedIndex = resolvedIndex
+        updateSelection()
+        let tile = tiles[resolvedIndex]
+        let windowID = CGWindowID(tile.window.windowID)
+        Log.debug("swipe-down preactivating index=\(resolvedIndex) wid=\(windowID)")
+        ignoreResignBriefly()
+        activateSpaceIfNeeded(for: tile.window)
+        activateWindow(pid: tile.ownerPID, windowID: windowID, title: tile.window.title, reassert: false)
+    }
+
+    private func pickFromSwipeDown(index: Int? = nil, selectUnderCursor: Bool = true) {
+        guard visible, !isPicking else { return }
+        InputInertiaShield.shared.suppress(for: 0.75)
+        cancelPendingTapPick()
+        backgroundTapPickArmed = false
+        backgroundTapStartPoint = nil
+
+        if let index, tiles.indices.contains(index) {
+            selectedIndex = index
+            updateSelection()
+            Log.debug("swipe-down picking armed tile index=\(index) wid=\(tiles[index].window.windowID)")
+        } else if selectUnderCursor, inputMode != .keyboard {
+            selectTileUnderCursorIfPresent()
+        }
+
+        guard tiles.indices.contains(selectedIndex) else {
+            window?.alphaValue = 0
+            hide(activatePrevious: false)
+            return
+        }
+
+        firstTapFallbackArmed = false
+        pick()
+    }
+
+    private func completeInteractiveSwipePick(index: Int?) {
+        guard visible, !isPicking else { return }
+        InputInertiaShield.shared.suppress(for: 0.75)
+        cancelPendingTapPick()
+        backgroundTapPickArmed = false
+        backgroundTapStartPoint = nil
+
+        if let index, tiles.indices.contains(index) {
+            selectedIndex = index
+            updateSelection()
+            Log.debug("swipe-down completing interactive pick index=\(index) wid=\(tiles[index].window.windowID)")
+        }
+
+        guard tiles.indices.contains(selectedIndex) else {
+            window?.alphaValue = 0
+            hide(activatePrevious: false)
+            return
+        }
+
+        let tile = tiles[selectedIndex]
+        promoteFocusedPreview(tile)
+        let pid = tile.ownerPID
+        let windowID = CGWindowID(tile.window.windowID)
+        let title = tile.window.title
+        prevFrontPID = 0
+        prevPickedWindowID = windowID
+        firstTapFallbackArmed = false
+        isPicking = true
+
+        // The swipe gesture already scrubbed/finished the zoom-in animation.
+        // Activate directly here instead of starting pick()'s second animation,
+        // so the gesture's animation is the full end-to-end pick transition.
+        activateSpaceIfNeeded(for: tile.window)
+        activateWindow(pid: pid, windowID: windowID, title: title)
+        window?.alphaValue = 0
+        hide(activatePrevious: false)
+        isPicking = false
+    }
+
+    private func ignoreResignBriefly() {
+        ignoreResignUntil = CFAbsoluteTimeGetCurrent() + 1.0
+    }
+
+    private func focusOverlayWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.orderFrontRegardless()
+        window?.makeKeyAndOrderFront(nil)
+        if let v = view { window?.makeFirstResponder(v) }
+    }
+
+    private func handleInterceptedMouseEvent(type: CGEventType, cgLocation: CGPoint) {
+        guard visible, !isPicking else { return }
+        let screenPoint = Self.nsScreenPoint(fromCGEventLocation: cgLocation)
+        let candidates = windowsByDisplay.isEmpty
+            ? window.map { [$0] } ?? []
+            : Array(windowsByDisplay.values)
+        guard let targetWindow = candidates.first(where: { $0.frame.contains(screenPoint) }) ?? window else { return }
+        let point = CGPoint(
+            x: screenPoint.x - targetWindow.frame.minX,
+            y: screenPoint.y - targetWindow.frame.minY
+        )
+        switch type {
+        case .leftMouseDown:
+            mouseDownAt(point)
+        case .leftMouseDragged:
+            mouseDraggedAt(point)
+        case .leftMouseUp:
+            mouseUpAt(point)
+        default:
+            break
+        }
+    }
+
+    private func armFirstTapFallback() {
+        firstTapFallbackArmed = true
+        backgroundTapPickArmed = false
+        backgroundTapStartPoint = nil
+        cancelPendingTapPick()
+    }
+
+    private func cancelPendingTapPick() {
+        pendingTapPick?.cancel()
+        pendingTapPick = nil
+    }
+
+    private func scheduleTapPickFallback(index: Int, requireMouseDownState: Bool) {
+        cancelPendingTapPick()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.visible,
+                  !self.isPicking,
+                  self.tiles.indices.contains(index) else { return }
+            if requireMouseDownState {
+                guard let state = self.dragState,
+                      state.index == index,
+                      !state.moved else { return }
+            } else {
+                guard self.backgroundTapPickArmed else { return }
+            }
+            self.selectedIndex = index
+            self.updateSelection()
+            self.dragState = nil
+            self.backgroundTapPickArmed = false
+            self.backgroundTapStartPoint = nil
+            self.pick()
+        }
+        pendingTapPick = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+    }
+
+    private func beginInteractiveVisibilityTransition(progress: CGFloat) -> Bool {
+        guard config.animations, config.windowScopeMode == .currentSpace else { return false }
+        ignoreResignBriefly()
+        isInteractiveTransition = true
+        interactiveProgress = Self.clamp01(progress)
+        interactiveFinishTargetVisible = nil
+        interactiveFinishShouldPick = false
+
+        if visible {
+            guard !tiles.isEmpty else {
+                isInteractiveTransition = false
+                return false
+            }
+            prepareInteractiveFramesFromCurrentTiles()
+            applyInteractiveVisibilityProgress(interactiveProgress)
+        } else {
+            show(interactive: true, initialProgress: interactiveProgress)
+        }
+        return true
+    }
+
+    private func updateInteractiveVisibilityTransition(progress: CGFloat) {
+        interactiveProgress = Self.clamp01(progress)
+        guard isInteractiveTransition, !interactiveFrames.isEmpty else { return }
+        applyInteractiveVisibilityProgress(interactiveProgress)
+    }
+
+    private func beginInteractivePickTransition(index requestedIndex: Int?) -> Bool {
+        guard visible,
+              config.animations,
+              config.windowScopeMode == .currentSpace else { return false }
+        let index = requestedIndex.flatMap { tiles.indices.contains($0) ? $0 : nil }
+            ?? tileIndexUnderCursor()
+            ?? (tiles.indices.contains(selectedIndex) ? selectedIndex : nil)
+        guard let index, tiles.indices.contains(index) else { return false }
+
+        ignoreResignBriefly()
+        selectedIndex = index
+        updateSelection()
+        promoteFocusedPreview(tiles[index])
+        guard let overlayWindow = overlayWindow(for: tiles[index].window) ?? window else { return false }
+        interactivePickFrames = tiles.enumerated().map { i, tile in
+            let start = tile.layer.presentation()?.frame ?? tile.layer.frame
+            let end = Self.contentLocalRect(forSourceCGFrame: tile.window.frame, overlayWindow: overlayWindow)
+            return InteractivePickFrame(
+                tile: tile,
+                start: start,
+                end: end,
+                startOpacity: Float(tile.layer.presentation()?.opacity ?? tile.layer.opacity),
+                endOpacity: 1,
+                selected: i == index
+            )
+        }
+        interactivePickProgress = 0
+        interactivePickIndex = index
+        isInteractivePickTransition = true
+        isInteractiveTransition = false
+        interactiveFrames = []
+        suspendFrames()
+        applyInteractivePickProgress(0)
+        return true
+    }
+
+    private func updateInteractivePickTransition(progress: CGFloat) {
+        interactivePickProgress = Self.clamp01(progress)
+        guard isInteractivePickTransition, !interactivePickFrames.isEmpty else { return }
+        applyInteractivePickProgress(interactivePickProgress)
+    }
+
+    private func finishInteractivePickTransition(commit: Bool, index requestedIndex: Int?) {
+        guard isInteractivePickTransition, !interactivePickFrames.isEmpty else {
+            if commit { pickFromSwipeDown(index: requestedIndex, selectUnderCursor: requestedIndex == nil) }
+            return
+        }
+        if let requestedIndex, tiles.indices.contains(requestedIndex) {
+            selectedIndex = requestedIndex
+            interactivePickIndex = requestedIndex
+            updateSelection()
+        }
+        if commit {
+            InputInertiaShield.shared.suppress(for: 0.75)
+        }
+
+        let targetProgress: CGFloat = commit ? 1 : 0
+        let distance = abs(targetProgress - interactivePickProgress)
+        let duration = max(0.06, animationDuration(Self.baseShowDuration) * TimeInterval(distance))
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(duration)
+        CATransaction.setAnimationTimingFunction(Self.smoothEasing)
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self else { return }
+            let finalIndex = self.interactivePickIndex ?? self.selectedIndex
+            self.isInteractivePickTransition = false
+            self.interactivePickFrames = []
+            self.interactivePickProgress = targetProgress
+            self.interactivePickIndex = nil
+            if commit {
+                self.completeInteractiveSwipePick(index: finalIndex)
+            } else {
+                self.backgroundLayer?.opacity = 1
+                for t in self.tiles {
+                    t.layer.zPosition = 0
+                    t.layer.opacity = 1
+                }
+                self.resumeFrames(after: 0)
+                self.updateSelection()
+                self.focusOverlayWindow()
+            }
+        }
+        for frame in interactivePickFrames {
+            frame.tile.setFrame(commit ? frame.end : frame.start)
+            frame.tile.layer.opacity = commit ? frame.endOpacity : frame.startOpacity
+        }
+        backgroundLayer?.opacity = Float(commit ? 0 : 1)
+        CATransaction.commit()
+    }
+
+    private func applyInteractivePickProgress(_ rawProgress: CGFloat) {
+        let progress = Self.clamp01(rawProgress)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for frame in interactivePickFrames {
+            frame.tile.setFrame(Self.interpolate(from: frame.start, to: frame.end, progress: progress))
+            frame.tile.layer.opacity = frame.startOpacity + (frame.endOpacity - frame.startOpacity) * Float(progress)
+            if frame.selected {
+                frame.tile.layer.zPosition = 1_000_000
+                frame.tile.layer.borderWidth = 3 * (1 - progress)
+                frame.tile.layer.shadowOpacity = Float(0.6 * (1 - progress) + 0.35 * progress)
+            } else {
+                frame.tile.layer.zPosition = 0
+            }
+        }
+        backgroundLayer?.opacity = Float(1 - progress)
+        CATransaction.commit()
+    }
+
+    private func finishInteractiveVisibilityTransition(visible targetVisible: Bool, pickSelected: Bool = false, pickIndex: Int? = nil) {
+        guard isInteractiveTransition else {
+            if targetVisible { showFromExternalTrigger() }
+            else if pickSelected { pickFromSwipeDown(index: pickIndex, selectUnderCursor: pickIndex == nil) }
+            else { hideFromExternalTrigger() }
+            return
+        }
+        guard !interactiveFrames.isEmpty else {
+            interactiveFinishTargetVisible = targetVisible
+            interactiveFinishShouldPick = pickSelected
+            return
+        }
+
+        if pickSelected {
+            if let pickIndex, tiles.indices.contains(pickIndex) {
+                selectedIndex = pickIndex
+                updateSelection()
+            } else {
+                selectTileUnderCursorIfPresent()
+            }
+        }
+        if !targetVisible {
+            InputInertiaShield.shared.suppress(for: 0.75)
+            if !pickSelected {
+                promoteFocusedPreview(returnFocusTile())
+            }
+        }
+
+        let targetProgress: CGFloat = targetVisible ? 1 : 0
+        let distance = abs(targetProgress - interactiveProgress)
+        let duration = max(0.06, animationDuration(Self.baseShowDuration) * TimeInterval(distance))
+
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(duration)
+        CATransaction.setAnimationTimingFunction(Self.smoothEasing)
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self else { return }
+            self.interactiveFinishTargetVisible = nil
+            self.interactiveFinishShouldPick = false
+            self.interactiveProgress = targetProgress
+            self.isInteractiveTransition = false
+            self.interactiveFrames = []
+            if targetVisible {
+                self.resumeFrames(after: 0)
+                self.updateSelection()
+            } else if pickSelected {
+                self.completeInteractiveSwipePick(index: pickIndex)
+            } else {
+                self.window?.alphaValue = 0
+                self.hide(activatePrevious: true)
+            }
+        }
+        for frame in interactiveFrames {
+            frame.tile.setFrame(targetVisible ? frame.grid : frame.source)
+        }
+        backgroundLayer?.opacity = Float(targetProgress)
+        CATransaction.commit()
+    }
+
+    private func prepareInteractiveFramesFromCurrentTiles() {
+        guard let w = window else { return }
+        interactiveFrames = tiles.map { tile in
+            let grid = tile.layer.presentation()?.frame ?? tile.layer.frame
+            let source = Self.contentLocalRect(forSourceCGFrame: tile.window.frame, overlayWindow: w)
+            return InteractiveFrame(tile: tile, source: source, grid: grid)
+        }
+        suspendFrames()
+    }
+
+    private func applyInteractiveVisibilityProgress(_ rawProgress: CGFloat) {
+        let progress = Self.clamp01(rawProgress)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for frame in interactiveFrames {
+            frame.tile.highlight = .none
+            frame.tile.setFrame(Self.interpolate(from: frame.source, to: frame.grid, progress: progress))
+            frame.tile.layer.opacity = 1
+        }
+        backgroundLayer?.opacity = Float(progress)
+        CATransaction.commit()
     }
 
     private func dismiss() {
@@ -188,7 +763,24 @@ final class Overlay {
         }
     }
 
-    private func show() {
+    private func show(interactive: Bool = false, initialProgress: CGFloat = 1) {
+        interactivePickFrames = []
+        interactivePickIndex = nil
+        isInteractivePickTransition = false
+        if interactive {
+            isInteractiveTransition = true
+            interactiveProgress = Self.clamp01(initialProgress)
+            interactiveFrames = []
+            interactiveFinishTargetVisible = nil
+            interactiveFinishShouldPick = false
+        } else {
+            isInteractiveTransition = false
+            interactiveFrames = []
+            interactiveFinishTargetVisible = nil
+            interactiveFinishShouldPick = false
+            interactiveProgress = 1
+        }
+
         let t0 = CFAbsoluteTimeGetCurrent()
         let prevApp = NSWorkspace.shared.frontmostApplication
         prevFrontPID = prevApp?.processIdentifier ?? 0
@@ -202,6 +794,8 @@ final class Overlay {
         let baseDisplayKey = Self.displayKeyString(for: screen)
         displayKey = config.windowScopeMode == .allSpaces ? "all-displays" : baseDisplayKey
         visible = true
+        clickInterceptor?.setEnabled(true)
+        armFirstTapFallback()
         refreshGeneration &+= 1
         let gen = refreshGeneration
         startActivityTimer()
@@ -266,13 +860,15 @@ final class Overlay {
             }
         }
         // Capture each tile's final grid frame, then teleport to its source
-        // window frame so animateShow can fly all tiles in Exposé-style.
+        // window frame so animateShow (or an interactive swipe) can fly all
+        // tiles in Exposé-style.
         let gridFrames = tiles.map { $0.layer.frame }
-        if config.animations && scope == .currentSpace {
-            backgroundLayer?.opacity = 0
-            for t in tiles {
-                let src = Self.contentLocalRect(forSourceCGFrame: t.window.frame, overlayWindow: primaryWindow)
-                t.setFrame(src)
+        let sourceFrames = tiles.map { Self.contentLocalRect(forSourceCGFrame: $0.window.frame, overlayWindow: primaryWindow) }
+        let canAnimateVisibility = config.animations && scope == .currentSpace
+        if canAnimateVisibility {
+            backgroundLayer?.opacity = Float(isInteractiveTransition ? interactiveProgress : 0)
+            for (i, t) in tiles.enumerated() {
+                t.setFrame(sourceFrames[i])
             }
         }
         CATransaction.commit()
@@ -284,7 +880,16 @@ final class Overlay {
         NSApp.activate(ignoringOtherApps: true)
         if let v = view { primaryWindow.makeFirstResponder(v) }
         let tFront = CFAbsoluteTimeGetCurrent()
-        if scope == .allSpaces { updateSelection() }
+        if isInteractiveTransition, canAnimateVisibility {
+            interactiveFrames = zip(zip(tiles, sourceFrames), gridFrames).map { pair, grid in
+                InteractiveFrame(tile: pair.0, source: pair.1, grid: grid)
+            }
+            suspendFrames()
+            applyInteractiveVisibilityProgress(interactiveProgress)
+            if let targetVisible = interactiveFinishTargetVisible {
+                finishInteractiveVisibilityTransition(visible: targetVisible, pickSelected: interactiveFinishShouldPick)
+            }
+        } else if scope == .allSpaces { updateSelection() }
         else { animateShow(gridFrames: gridFrames) }
         let tEnd = CFAbsoluteTimeGetCurrent()
         Log.debug(String(format: "render: filter=%.1f window=%.1f(new=%@) installTiles=%.1f orderFront+activate=%.1f animate=%.1f total=%.1f n=%d",
@@ -300,6 +905,25 @@ final class Overlay {
     private static func cursorScreen() -> NSScreen {
         let p = NSEvent.mouseLocation
         return NSScreen.screens.first(where: { $0.frame.contains(p) }) ?? NSScreen.main ?? NSScreen.screens.first!
+    }
+
+    private static func clamp01(_ value: CGFloat) -> CGFloat {
+        min(1, max(0, value))
+    }
+
+    private static func nsScreenPoint(fromCGEventLocation point: CGPoint) -> CGPoint {
+        guard let primary = NSScreen.screens.first else { return point }
+        return CGPoint(x: point.x, y: primary.frame.maxY - point.y)
+    }
+
+    private static func interpolate(from a: CGRect, to b: CGRect, progress rawProgress: CGFloat) -> CGRect {
+        let p = clamp01(rawProgress)
+        return CGRect(
+            x: a.origin.x + (b.origin.x - a.origin.x) * p,
+            y: a.origin.y + (b.origin.y - a.origin.y) * p,
+            width: a.width + (b.width - a.width) * p,
+            height: a.height + (b.height - a.height) * p
+        )
     }
 
     private static func displayID(for screen: NSScreen) -> CGDirectDisplayID {
@@ -393,6 +1017,7 @@ final class Overlay {
 
     private func frontmostApplicationChanged(_ app: NSRunningApplication) {
         guard app.processIdentifier != getpid(), app.activationPolicy == .regular else { return }
+        guard !(visible && (isInteractivePickTransition || isInteractiveTransition)) else { return }
         prevFrontPID = app.processIdentifier
         let focused = focusedWindow(pid: prevFrontPID)
         prevFrontWindowID = focused?.windowID
@@ -630,6 +1255,7 @@ final class Overlay {
         if preferredMatch != nil {
             preferredSelection = nil
         }
+        applyPreviewQuality(captureIfNeeded: false)
         let live = config.livePreviewsEnabled
         Task {
             await withTaskGroup(of: Void.self) { group in
@@ -948,6 +1574,7 @@ final class Overlay {
     }
 
     private func selectApp(startingWith letter: String) {
+        inputMode = .keyboard
         guard config.tilePicksMode != .letters,
               config.letterJumpEnabled, !tiles.isEmpty else { return }
         let needle = letter.lowercased()
@@ -964,6 +1591,7 @@ final class Overlay {
     }
 
     private func dispatch(_ action: Action) {
+        inputMode = .keyboard
         switch action {
         case .pick: pick()
         case .dismiss:
@@ -1197,12 +1825,31 @@ final class Overlay {
 
     private func activatePreferredWindow(_ selection: PreferredSelection) {
         let resolvedID = resolveMovedWindowID(for: selection) ?? selection.windowID ?? 0
-        raiseAXWindow(pid: selection.processID, windowID: resolvedID, title: selection.title)
-        if let app = NSRunningApplication(processIdentifier: selection.processID) {
+        activateWindow(pid: selection.processID, windowID: resolvedID, title: selection.title)
+        Log.write("return focus wid=\(resolvedID) pid=\(selection.processID) title=\(selection.title ?? "")")
+    }
+
+    private func activateWindow(pid: pid_t, windowID: CGWindowID, title: String?, reassert: Bool = true) {
+        raiseAXWindow(pid: pid, windowID: windowID, title: title)
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            app.unhide()
             app.activate(options: [.activateAllWindows])
         }
-        raiseAXWindow(pid: selection.processID, windowID: resolvedID, title: selection.title)
-        Log.write("return focus wid=\(resolvedID) pid=\(selection.processID) title=\(selection.title ?? "")")
+        raiseAXWindow(pid: pid, windowID: windowID, title: title)
+
+        guard reassert else { return }
+        // WindowServer/AppKit can occasionally settle focus after the overlay
+        // orders out. Re-assert both AX focus and WindowServer z-order once
+        // more after the overlay is gone so the chosen document is frontmost,
+        // not only focused/main inside its app.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self else { return }
+            if let app = NSRunningApplication(processIdentifier: pid) {
+                app.unhide()
+                app.activate(options: [.activateAllWindows])
+            }
+            self.raiseAXWindow(pid: pid, windowID: windowID, title: title)
+        }
     }
 
     private func resolveMovedWindowID(for selection: PreferredSelection) -> CGWindowID? {
@@ -1324,6 +1971,19 @@ final class Overlay {
 
     private func hide(activatePrevious: Bool = true) {
         refreshGeneration &+= 1
+        clickInterceptor?.setEnabled(false)
+        cancelPendingTapPick()
+        firstTapFallbackArmed = false
+        backgroundTapPickArmed = false
+        backgroundTapStartPoint = nil
+        swipeGesture = nil
+        interactiveFrames = []
+        interactiveFinishTargetVisible = nil
+        interactiveFinishShouldPick = false
+        isInteractiveTransition = false
+        interactivePickFrames = []
+        interactivePickIndex = nil
+        isInteractivePickTransition = false
         let toStop = allTiles
         for t in toStop { t.suppressFrames = true }
         stopActivityTimer()
@@ -1489,6 +2149,49 @@ final class Overlay {
         }
     }
 
+    private func applyPreviewQuality(captureIfNeeded: Bool = true) {
+        let live = config.livePreviewsEnabled
+        switch config.previewQualityMode {
+        case .efficient:
+            for t in allTiles { t.setBestResolution(false, live: live, captureIfNeeded: captureIfNeeded) }
+        case .balanced:
+            // Balanced mode keeps selection movement cheap. It does not follow
+            // the highlighted tile; explicit actions promote a tile via
+            // promoteFocusedPreview(_:): enter/click pick, peek, or pop.
+            for t in allTiles { t.setBestResolution(false, live: live, captureIfNeeded: captureIfNeeded) }
+        case .sharp:
+            for t in allTiles { t.setBestResolution(true, live: live, captureIfNeeded: captureIfNeeded) }
+        }
+    }
+
+    private func promoteFocusedPreview(_ tile: Tile?) {
+        guard config.previewQualityMode == .balanced, let tile else { return }
+        // Don't show an old high-resolution cache during peek/pick/pop. Keep
+        // the current nominal frame visible, then replace it with a fresh
+        // Retina capture as soon as WindowServer returns one.
+        tile.setBestResolution(
+            true,
+            live: config.livePreviewsEnabled,
+            useCachedImage: false,
+            forceRefresh: true
+        )
+    }
+
+    private func returnFocusTile() -> Tile? {
+        if let focus = returnFocus,
+           let idx = preferredSelectionIndex(in: tiles, for: focus) {
+            return tiles[idx]
+        }
+        if let id = prevFrontWindowID,
+           let tile = tiles.first(where: { CGWindowID($0.window.windowID) == id }) {
+            return tile
+        }
+        if let tile = tiles.first(where: { $0.ownerPID == prevFrontPID && ($0.window.title ?? "") == prevFrontTitle }) {
+            return tile
+        }
+        return tiles.first(where: { $0.ownerPID == prevFrontPID })
+    }
+
     private func move(dx: Int, dy: Int) {
         guard !tiles.isEmpty, !isZoomed else { return }
         if config.windowScopeMode == .allSpaces {
@@ -1579,6 +2282,7 @@ final class Overlay {
     private func pick() {
         guard tiles.indices.contains(selectedIndex), !isPicking else { return }
         let tile = tiles[selectedIndex]
+        promoteFocusedPreview(tile)
         let pid = tile.ownerPID
         let windowID = CGWindowID(tile.window.windowID)
         let title = tile.window.title
@@ -1590,11 +2294,7 @@ final class Overlay {
               config.animations,
               config.windowScopeMode != .allSpaces else {
             activateSpaceIfNeeded(for: tile.window)
-            raiseAXWindow(pid: pid, windowID: windowID, title: title)
-            if let app = NSRunningApplication(processIdentifier: pid) {
-                app.activate(options: [.activateAllWindows])
-            }
-            raiseAXWindow(pid: pid, windowID: windowID, title: title)
+            activateWindow(pid: pid, windowID: windowID, title: title)
             hide(activatePrevious: false)
             isPicking = false
             return
@@ -1634,11 +2334,7 @@ final class Overlay {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 guard let self else { return }
                 self.activateSpaceIfNeeded(for: tile.window)
-                self.raiseAXWindow(pid: pid, windowID: windowID, title: title)
-                if let app = NSRunningApplication(processIdentifier: pid) {
-                    app.activate(options: [.activateAllWindows])
-                }
-                self.raiseAXWindow(pid: pid, windowID: windowID, title: title)
+                self.activateWindow(pid: pid, windowID: windowID, title: title)
                 // Give WindowServer time to actually reorder before we drop
                 // the overlay; without this the pre-activation window order
                 // flashes through between hide() and activation taking
@@ -1687,9 +2383,7 @@ final class Overlay {
         for win in windows {
             var wid: CGWindowID = 0
             if _AXUIElementGetWindow(win, &wid) == .success, wid == windowID {
-                AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, win)
-                AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
-                AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                selectAXWindow(win, in: app)
                 return
             }
         }
@@ -1698,22 +2392,39 @@ final class Overlay {
             var titleRef: CFTypeRef?
             AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef)
             if let t = titleRef as? String, t == title {
-                AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, win)
-                AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
-                AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                selectAXWindow(win, in: app)
                 return
             }
         }
     }
 
+    private func selectAXWindow(_ win: AXUIElement, in app: AXUIElement) {
+        // Focus is not always enough for AppKit apps: a window can be raised
+        // while a different document window is still considered the app's
+        // selected/main window. Set every writable AX hint we can, then raise.
+        AXUIElementSetAttributeValue(app, kAXMainWindowAttribute as CFString, win)
+        AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, win)
+        AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(win, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(win, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+        AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+    }
+
     private func mouseDownAt(_ point: NSPoint) {
+        inputMode = .gesture
         if isZoomed {
             dragState = nil
             pick()
             return
         }
-        guard let i = tiles.firstIndex(where: { $0.layer.frame.contains(point) }) else {
+        guard let i = tiles.firstIndex(where: { tileContainsPoint($0, point: point) }) else {
             dragState = nil
+            if firstTapFallbackArmed, tiles.indices.contains(selectedIndex) {
+                firstTapFallbackArmed = false
+                backgroundTapPickArmed = true
+                backgroundTapStartPoint = point
+                scheduleTapPickFallback(index: selectedIndex, requireMouseDownState: false)
+            }
             return
         }
         let tile = tiles[i]
@@ -1727,13 +2438,33 @@ final class Overlay {
         tile.layer.zPosition = 1
         selectedIndex = i
         updateSelection()
+        if firstTapFallbackArmed {
+            firstTapFallbackArmed = false
+            scheduleTapPickFallback(index: i, requireMouseDownState: true)
+        }
+    }
+
+    private func tileContainsPoint(_ tile: Tile, point: CGPoint) -> Bool {
+        if tile.layer.frame.contains(point) { return true }
+        if let frame = tile.layer.presentation()?.frame, frame.contains(point) { return true }
+        return false
     }
 
     private func mouseDraggedAt(_ point: NSPoint) {
+        if backgroundTapPickArmed,
+           let start = backgroundTapStartPoint,
+           hypot(point.x - start.x, point.y - start.y) > 5 {
+            backgroundTapPickArmed = false
+            backgroundTapStartPoint = nil
+            cancelPendingTapPick()
+        }
         guard var state = dragState, tiles.indices.contains(state.index) else { return }
         if !state.moved {
             let dist = hypot(point.x - state.startPoint.x, point.y - state.startPoint.y)
-            if dist > 5 { state.moved = true }
+            if dist > 5 {
+                state.moved = true
+                cancelPendingTapPick()
+            }
         }
         if state.moved {
             let tile = tiles[state.index]
@@ -1754,8 +2485,17 @@ final class Overlay {
     private func mouseUpAt(_ point: NSPoint) {
         guard let state = dragState, tiles.indices.contains(state.index) else {
             dragState = nil
+            if backgroundTapPickArmed, tiles.indices.contains(selectedIndex) {
+                cancelPendingTapPick()
+                backgroundTapPickArmed = false
+                backgroundTapStartPoint = nil
+                pick()
+            }
             return
         }
+        cancelPendingTapPick()
+        backgroundTapPickArmed = false
+        backgroundTapStartPoint = nil
         let tile = tiles[state.index]
         tile.layer.zPosition = 0
         if state.moved {
@@ -1833,6 +2573,7 @@ final class Overlay {
             let w = avail.height * srcAR
             target = CGRect(x: avail.midX - w / 2, y: avail.minY, width: w, height: avail.height)
         }
+        promoteFocusedPreview(tiles[selectedIndex])
         savedFrames = tiles.map { $0.layer.frame }
         isZoomed = true
         let duration = animationDuration(Self.basePeekDuration)
@@ -1937,6 +2678,7 @@ final class Overlay {
     }
 
     private func appendPickBuffer(_ ch: String) {
+        inputMode = .keyboard
         guard config.tilePicksMode == .letters else { return }
         let candidate = pickBuffer + ch
         let matches = tiles.filter { tile in
@@ -1959,6 +2701,7 @@ final class Overlay {
     }
 
     private func popPickBuffer() {
+        inputMode = .keyboard
         guard config.tilePicksMode == .letters else { return }
         guard !pickBuffer.isEmpty else { return }
         pickBuffer.removeLast()

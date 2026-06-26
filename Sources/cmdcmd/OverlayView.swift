@@ -21,6 +21,10 @@ final class OverlayView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
     override func keyDown(with event: NSEvent) {
         let bareMods = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if event.keyCode == 49 && bareMods.isEmpty {

@@ -4,31 +4,81 @@ import CoreGraphics
 final class Tile: NSObject {
     static let colorNames = ["green", "blue", "red", "yellow", "orange", "purple"]
 
-    private static let cacheLock = NSLock()
-    private static var frameCache: [CGWindowID: CGImage] = [:]
-    private static var frameCacheOrder: [CGWindowID] = []
-    private static let frameCacheLimit = 100
-    private static let captureQueue = DispatchQueue(label: "cmdcmd.tile.capture", qos: .userInteractive, attributes: .concurrent)
-    private static let pollInterval: TimeInterval = 1.0 / 15.0
-
-    static func cachedFrame(for id: CGWindowID) -> CGImage? {
-        cacheLock.lock(); defer { cacheLock.unlock() }
-        return frameCache[id]
+    private struct FrameCacheKey: Hashable {
+        let windowID: CGWindowID
+        let bestResolution: Bool
     }
 
-    static func setCachedFrame(_ image: CGImage, for id: CGWindowID) {
+    private struct FrameCacheEntry {
+        let image: CGImage
+        let bytes: Int
+    }
+
+    private static let cacheLock = NSLock()
+    private static var frameCache: [FrameCacheKey: FrameCacheEntry] = [:]
+    private static var frameCacheOrder: [FrameCacheKey] = []
+    private static var frameCacheBytes = 0
+    private static let frameCacheLimit = 64
+    private static let frameCacheByteLimit = 64 * 1024 * 1024
+    // Keep WindowServer capture pressure bounded. With many tiles, a
+    // concurrent queue can stampede CGSHWCaptureWindowList every frame.
+    private static let captureQueue = DispatchQueue(label: "cmdcmd.tile.capture", qos: .userInitiated)
+    private static let schedulerInterval: TimeInterval = 1.0 / 10.0
+    private static let retinaPollInterval: TimeInterval = 1.0 / 10.0
+    private static let nominalPollInterval: TimeInterval = 1.0 / 5.0
+    private static let idlePollInterval: TimeInterval = 1.0 / 2.0
+    private static let activitySampleInterval: TimeInterval = 0.5
+
+    static func cachedFrame(for id: CGWindowID, bestResolution: Bool = false) -> CGImage? {
         cacheLock.lock(); defer { cacheLock.unlock() }
-        if frameCache[id] == nil {
-            frameCacheOrder.append(id)
-        } else {
-            frameCacheOrder.removeAll { $0 == id }
-            frameCacheOrder.append(id)
+        return frameCache[FrameCacheKey(windowID: id, bestResolution: bestResolution)]?.image
+    }
+
+    static func setCachedFrame(_ image: CGImage, for id: CGWindowID, bestResolution: Bool = false) {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        let key = FrameCacheKey(windowID: id, bestResolution: bestResolution)
+        if let old = frameCache[key] {
+            frameCacheBytes -= old.bytes
+            frameCacheOrder.removeAll { $0 == key }
         }
-        frameCache[id] = image
-        while frameCacheOrder.count > frameCacheLimit {
+        let bytes = max(1, image.bytesPerRow * image.height)
+        frameCacheOrder.append(key)
+        frameCache[key] = FrameCacheEntry(image: image, bytes: bytes)
+        frameCacheBytes += bytes
+        while frameCacheOrder.count > 1 &&
+                (frameCacheOrder.count > frameCacheLimit || frameCacheBytes > frameCacheByteLimit) {
             let evict = frameCacheOrder.removeFirst()
-            frameCache.removeValue(forKey: evict)
+            if let old = frameCache.removeValue(forKey: evict) {
+                frameCacheBytes -= old.bytes
+            }
         }
+    }
+
+    private static func frameSignature(_ image: CGImage) -> UInt64? {
+        let width = 8
+        let height = 8
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+        context.interpolationQuality = .low
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in pixels {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return hash
     }
 
     static func color(forName name: String) -> NSColor? {
@@ -68,6 +118,10 @@ final class Tile: NSObject {
     private var hasRenderedLiveFrame = false
     var suppressFrames = false
     private var loggedFirstLiveFrame = false
+    private var bestResolution = false
+    private var lastCaptureAt: CFAbsoluteTime = 0
+    private var lastActivitySampleAt: CFAbsoluteTime = 0
+    private var lastFrameSignature: UInt64?
 
     init(window: WindowInfo, ownerPID: pid_t) {
         self.window = window
@@ -163,7 +217,7 @@ final class Tile: NSObject {
         fallback.string = self.windowTitle
         super.init()
 
-        if let cached = Tile.cachedFrame(for: window.windowID) {
+        if let cached = Tile.cachedFrame(for: window.windowID, bestResolution: bestResolution) {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             inner.contents = cached
@@ -174,6 +228,36 @@ final class Tile: NSObject {
 
     var tintColorName: String? {
         didSet { applyTint() }
+    }
+
+    func setBestResolution(
+        _ enabled: Bool,
+        live: Bool,
+        captureIfNeeded: Bool = true,
+        useCachedImage: Bool = true,
+        forceRefresh: Bool = false
+    ) {
+        guard bestResolution != enabled || forceRefresh else { return }
+        bestResolution = enabled
+        hasRenderedLiveFrame = false
+        loggedFirstLiveFrame = false
+        lastCaptureAt = 0
+        lastActivitySampleAt = 0
+        let cached = useCachedImage ? Tile.cachedFrame(for: window.windowID, bestResolution: enabled) : nil
+        if let cached {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            content.contents = cached
+            fallbackText.isHidden = true
+            CATransaction.commit()
+            hasRenderedFrame = true
+        }
+        if captureIfNeeded && (cached == nil || forceRefresh) {
+            Task { await snapshot(force: forceRefresh) }
+        }
+        if live, pollTimer == nil {
+            Task { await start() }
+        }
     }
 
     private func applyTint() {
@@ -364,29 +448,37 @@ final class Tile: NSObject {
     /// Single-shot SkyLight capture used to seed the tile before the live
     /// poll has a frame. Cheap to call: returns nil and lets the cached
     /// thumbnail keep showing if SkyLight has nothing for this window yet.
-    func snapshot() async {
-        if cancelled || hasRenderedLiveFrame { return }
+    func snapshot(force: Bool = false) async {
+        if cancelled || (!force && hasRenderedLiveFrame) { return }
         guard let sl = SkyLightCapture.shared else { return }
         let wid = window.windowID
-        let image: CGImage? = await withCheckedContinuation { (cont: CheckedContinuation<CGImage?, Never>) in
-            Tile.captureQueue.async { cont.resume(returning: sl.captureImage(windowID: wid)) }
+        let best = bestResolution
+        let result: (image: CGImage, signature: UInt64?)? = await withCheckedContinuation { cont in
+            Tile.captureQueue.async {
+                guard let image = sl.captureImage(windowID: wid, bestResolution: best) else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                cont.resume(returning: (image, Tile.frameSignature(image)))
+            }
         }
-        guard let image else { return }
-        if cancelled || hasRenderedLiveFrame { return }
-        Tile.setCachedFrame(image, for: wid)
+        guard let result else { return }
+        let image = result.image
+        if cancelled || bestResolution != best || (!force && hasRenderedLiveFrame) { return }
+        Tile.setCachedFrame(image, for: wid, bestResolution: best)
         await MainActor.run {
-            guard !self.hasRenderedLiveFrame else { return }
+            guard self.bestResolution == best, force || !self.hasRenderedLiveFrame else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             self.content.contents = image
             self.fallbackText.isHidden = true
             CATransaction.commit()
             self.hasRenderedFrame = true
-            self.lastSignificantChangeAt = CFAbsoluteTimeGetCurrent()
+            self.noteFrameSignature(result.signature, now: CFAbsoluteTimeGetCurrent())
         }
     }
 
-    /// Start a 15 fps SkyLight poll. No-op if SkyLight is unavailable on this
+    /// Start a bounded SkyLight poll. No-op if SkyLight is unavailable on this
     /// macOS — tiles then just keep their cached thumbnail.
     func start() async {
         if cancelled { return }
@@ -398,13 +490,20 @@ final class Tile: NSObject {
         stopPolling()
         let wid = window.windowID
         let t = DispatchSource.makeTimerSource(queue: Tile.captureQueue)
-        t.schedule(deadline: .now(), repeating: Tile.pollInterval, leeway: .milliseconds(10))
+        t.schedule(deadline: .now(), repeating: Tile.schedulerInterval, leeway: .milliseconds(25))
         t.setEventHandler { [weak self] in
             guard let self, !self.cancelled, !self.suppressFrames else { return }
-            guard let image = sl.captureImage(windowID: wid) else { return }
-            Tile.setCachedFrame(image, for: wid)
+            let now = CFAbsoluteTimeGetCurrent()
+            guard now - self.lastCaptureAt >= self.currentPollInterval() else { return }
+            self.lastCaptureAt = now
+
+            let best = self.bestResolution
+            guard let image = sl.captureImage(windowID: wid, bestResolution: best) else { return }
+            let shouldSample = now - self.lastActivitySampleAt >= Tile.activitySampleInterval
+            let signature = shouldSample ? Tile.frameSignature(image) : nil
+            Tile.setCachedFrame(image, for: wid, bestResolution: best)
             DispatchQueue.main.async { [weak self] in
-                guard let self, !self.cancelled, !self.suppressFrames else { return }
+                guard let self, !self.cancelled, !self.suppressFrames, self.bestResolution == best else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 self.content.contents = image
@@ -412,15 +511,35 @@ final class Tile: NSObject {
                 CATransaction.commit()
                 self.hasRenderedFrame = true
                 self.hasRenderedLiveFrame = true
-                self.lastSignificantChangeAt = CFAbsoluteTimeGetCurrent()
+                if shouldSample {
+                    self.lastActivitySampleAt = now
+                    self.noteFrameSignature(signature, now: now)
+                }
                 if !self.loggedFirstLiveFrame {
                     self.loggedFirstLiveFrame = true
-                    Log.write("tile first live frame wid=\(wid) size=\(image.width)x\(image.height)")
+                    Log.write("tile first live frame wid=\(wid) size=\(image.width)x\(image.height) best=\(best)")
                 }
             }
         }
         t.resume()
         pollTimer = t
+    }
+
+    private func currentPollInterval() -> TimeInterval {
+        if bestResolution { return Tile.retinaPollInterval }
+        if isIdle { return Tile.idlePollInterval }
+        return Tile.nominalPollInterval
+    }
+
+    private func noteFrameSignature(_ signature: UInt64?, now: CFAbsoluteTime) {
+        guard let signature else {
+            if lastFrameSignature == nil { lastSignificantChangeAt = now }
+            return
+        }
+        if lastFrameSignature != signature {
+            lastFrameSignature = signature
+            lastSignificantChangeAt = now
+        }
     }
 
     private func stopPolling() {
@@ -467,6 +586,7 @@ final class Tile: NSObject {
         }
         guard next != isIdle else { return }
         isIdle = next
+        Log.debug("tile idle wid=\(window.windowID) idle=\(next)")
         let target: Float = next ? 1 : 0
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.25)
