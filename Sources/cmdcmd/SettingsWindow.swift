@@ -11,7 +11,7 @@ final class SettingsWindowController: NSWindowController {
     init(config: Config) {
         model = SettingsModel(config: config)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 740),
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 860),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -30,6 +30,8 @@ private final class SettingsModel: ObservableObject {
     @Published var animations: Bool { didSet { save() } }
     @Published var animationSpeed: Double { didSet { save() } }
     @Published var livePreviews: Bool { didSet { save() } }
+    @Published var trackpadSwipe: Bool { didSet { save(); refreshTrackpadConflicts() } }
+    @Published var previewQuality: PreviewQuality { didSet { save() } }
     @Published var displayMode: DisplayMode { didSet { save() } }
     @Published var letterJump: Bool { didSet { save() } }
     @Published var usageOrdering: Bool { didSet { save() } }
@@ -37,18 +39,22 @@ private final class SettingsModel: ObservableObject {
     @Published var windowScope: WindowScope { didSet { save() } }
     private var base: Config
     @Published var status: String = ""
+    @Published var trackpadConflicts: [TrackpadGestureConflict] = []
     var onSave: ((Config) -> Void)?
 
     init(config: Config) {
         animations = config.animations
         animationSpeed = config.animationSpeedOrDefault
         livePreviews = config.livePreviewsEnabled
+        trackpadSwipe = config.trackpadSwipeEnabled
+        previewQuality = config.previewQualityMode
         displayMode = config.displayModeOrDefault
         letterJump = config.letterJumpEnabled
         usageOrdering = config.usageOrderingEnabled
         tilePicks = config.tilePicksMode
         windowScope = config.windowScopeMode
         base = config
+        refreshTrackpadConflicts()
     }
 
     func save() {
@@ -56,6 +62,8 @@ private final class SettingsModel: ObservableObject {
         config.animations = animations
         config.animationSpeed = animationSpeed
         config.livePreviews = livePreviews
+        config.trackpadSwipe = trackpadSwipe
+        config.previewQuality = previewQuality.rawValue
         config.displayMode = displayMode
         config.letterJump = letterJump
         config.usageOrdering = usageOrdering
@@ -66,6 +74,8 @@ private final class SettingsModel: ObservableObject {
                 ("animations", animations ? "true" : "false"),
                 ("animationSpeed", jsonNumber(animationSpeed)),
                 ("livePreviews", livePreviews ? "true" : "false"),
+                ("trackpadSwipe", trackpadSwipe ? "true" : "false"),
+                ("previewQuality", "\"\(previewQuality.rawValue)\""),
                 ("windowScope", "\"\(windowScope.rawValue)\""),
                 ("displayMode", "\"\(displayMode.rawValue)\""),
                 ("letterJump", letterJump ? "true" : "false"),
@@ -86,6 +96,22 @@ private final class SettingsModel: ObservableObject {
         while s.contains(".") && s.last == "0" { s.removeLast() }
         if s.last == "." { s.removeLast() }
         return s
+    }
+
+    func refreshTrackpadConflicts() {
+        trackpadConflicts = TrackpadGestureSettings.conflicts()
+    }
+
+    func disableMacOSThreeFingerSwipes() {
+        TrackpadGestureSettings.disableMacOSThreeFingerSwipes()
+        refreshTrackpadConflicts()
+        status = trackpadConflicts.isEmpty
+            ? "Disabled macOS 3-finger swipes"
+            : "Some system gestures are still enabled"
+    }
+
+    func openTrackpadSettings() {
+        TrackpadGestureSettings.openTrackpadSettings()
     }
 
     func openConfig() {
@@ -147,6 +173,53 @@ private struct SettingsRootView: View {
                 }
             }
             .toggleStyle(.switch)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Preview quality").font(.system(size: 13, weight: .medium))
+                Picker("", selection: $model.previewQuality) {
+                    Text("Efficient").tag(PreviewQuality.efficient)
+                    Text("Balanced").tag(PreviewQuality.balanced)
+                    Text("Sharp").tag(PreviewQuality.sharp)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                Text("Balanced keeps the grid light and switches to Retina only when you pick, click, peek, or pop a tile. Sharp asks for Retina captures for every tile.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(isOn: $model.trackpadSwipe) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("3-finger trackpad swipe").font(.system(size: 13, weight: .medium))
+                        Text("Swipe up to reveal cmdcmd; swipe down to return to the original window.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                if model.trackpadSwipe && !model.trackpadConflicts.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("macOS also has 3-finger swipe gestures enabled, which can conflict with cmdcmd.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(model.trackpadConflicts.map { $0.name }.uniqued().joined(separator: ", "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Button("Disable macOS 3-finger swipes") {
+                                model.disableMacOSThreeFingerSwipes()
+                            }
+                            Button("Open Trackpad Settings") {
+                                model.openTrackpadSettings()
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
 
             Toggle(isOn: $model.letterJump) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -220,6 +293,13 @@ private struct SettingsRootView: View {
             }
         }
         .padding(24)
-        .frame(minWidth: 420, minHeight: 700)
+        .frame(minWidth: 460, minHeight: 820)
+    }
+}
+
+private extension Array where Element == String {
+    func uniqued() -> [String] {
+        var seen = Set<String>()
+        return filter { seen.insert($0).inserted }
     }
 }

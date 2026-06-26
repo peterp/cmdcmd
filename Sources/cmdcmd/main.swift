@@ -49,8 +49,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     )
 
     var settingsFactory: (() -> SettingsWindowController)?
+    var urlHandler: ((URL) -> Bool)? {
+        didSet { flushPendingURLs() }
+    }
     private var settingsController: SettingsWindowController?
     private var statusItem: NSStatusItem?
+    private var pendingURLs: [URL] = []
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         return buildAppMenu()
@@ -111,6 +115,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        pendingURLs.append(contentsOf: urls)
+        flushPendingURLs()
+    }
+
+    private func flushPendingURLs() {
+        guard let urlHandler else { return }
+        let urls = pendingURLs
+        pendingURLs.removeAll()
+        for url in urls where !urlHandler(url) {
+            Log.write("unhandled URL: \(url.absoluteString)")
+        }
+    }
+
     @objc func openSettings() {
         let controller = settingsController ?? settingsFactory?()
         settingsController = controller
@@ -138,6 +156,72 @@ appDelegate.applyDisplayMode(appConfig.displayModeOrDefault)
 let tracker = SpaceTracker()
 let overlay = Overlay(tracker: tracker, config: appConfig)
 var trigger: AnyObject?
+var trackpadSwipeMonitor: TrackpadSwipeMonitor?
+
+func updateTrackpadSwipeMonitor() {
+    guard appConfig.trackpadSwipeEnabled else {
+        trackpadSwipeMonitor = nil
+        Log.write("trackpad swipe monitor disabled")
+        return
+    }
+    if trackpadSwipeMonitor == nil {
+        trackpadSwipeMonitor = TrackpadSwipeMonitor { event in
+            overlay.handleTrackpadSwipe(event)
+        }
+    }
+    let conflicts = TrackpadGestureSettings.conflicts()
+    if !conflicts.isEmpty {
+        let names = Set(conflicts.map(\.name)).sorted().joined(separator: ", ")
+        Log.write("macOS 3-finger swipe gestures may conflict with cmdcmd: \(names)")
+    }
+}
+
+updateTrackpadSwipeMonitor()
+
+func cmdcmdURLCommand(_ url: URL) -> String? {
+    guard url.scheme?.lowercased() == "cmdcmd" else { return nil }
+    var parts: [String] = []
+    if let host = url.host(percentEncoded: false), !host.isEmpty {
+        parts.append(host)
+    }
+    parts.append(contentsOf: url.pathComponents.filter { $0 != "/" })
+    let raw = parts.joined(separator: "-")
+    if raw.isEmpty { return "show" }
+    return raw
+        .lowercased()
+        .replacingOccurrences(of: "_", with: "-")
+        .replacingOccurrences(of: " ", with: "-")
+}
+
+@discardableResult
+func handleCmdcmdURL(_ url: URL) -> Bool {
+    guard let command = cmdcmdURLCommand(url) else { return false }
+    switch command {
+    case "show", "open", "activate":
+        overlay.showFromExternalTrigger()
+    case "toggle":
+        overlay.toggle()
+    case "hide", "dismiss", "close":
+        overlay.hideFromExternalTrigger()
+    case "swipe-up":
+        overlay.showFromExternalTrigger()
+    case "swipe-down":
+        overlay.hideFromExternalTrigger()
+    case "swipe-left":
+        overlay.performExternalAction(.moveLeft)
+    case "swipe-right":
+        overlay.performExternalAction(.moveRight)
+    default:
+        if let action = Action(rawValue: command) {
+            overlay.performExternalAction(action)
+        } else {
+            Log.write("unknown cmdcmd URL command '\(command)' from \(url.absoluteString)")
+        }
+    }
+    return true
+}
+
+appDelegate.urlHandler = handleCmdcmdURL
 
 appDelegate.settingsFactory = {
     let controller = SettingsWindowController(config: appConfig)
@@ -145,14 +229,15 @@ appDelegate.settingsFactory = {
         appConfig = newConfig
         overlay.updateConfig(newConfig)
         appDelegate.applyDisplayMode(newConfig.displayModeOrDefault)
+        updateTrackpadSwipeMonitor()
     }
     return controller
 }
 
 func startApp() {
     let fire = {
+        overlay.enterKeyboardMode()
         overlay.toggle()
-        dumpState(tracker: tracker)
     }
     if appConfig.triggerSpec.lowercased() == "cmd-cmd" {
         trigger = CmdChord(handler: fire)

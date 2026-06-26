@@ -14,11 +14,31 @@ private struct CmdChordStateMachine {
     mutating func handleFlags(keyCode: Int, flags: CGEventFlags) -> Bool {
         let wasBothDown = leftDown && rightDown
         let raw = flags.rawValue
+        let commandDown = raw & CGEventFlags.maskCommand.rawValue != 0
+        let leftBit = commandDown && raw & 0x8 != 0
+        let rightBit = commandDown && raw & 0x10 != 0
         switch keyCode {
         case kVK_Command:
-            leftDown = raw & CGEventFlags.maskCommand.rawValue != 0 && raw & 0x8 != 0
+            if !commandDown {
+                leftDown = false
+                rightDown = false
+            } else {
+                // Side-specific flags are not perfectly consistent for very
+                // fast chords: sometimes both sides are present, sometimes
+                // only the side that changed is present. Treat side bits as
+                // authoritative when they exist, but preserve the previously
+                // known opposite side unless this event is that side changing.
+                leftDown = leftBit || (!rightBit && commandDown)
+                if rightBit { rightDown = true }
+            }
         case kVK_RightCommand:
-            rightDown = raw & CGEventFlags.maskCommand.rawValue != 0 && raw & 0x10 != 0
+            if !commandDown {
+                leftDown = false
+                rightDown = false
+            } else {
+                rightDown = rightBit || (!leftBit && commandDown)
+                if leftBit { leftDown = true }
+            }
         default:
             return false
         }
@@ -57,7 +77,23 @@ final class CmdChord {
 
     init(handler: @escaping () -> Void) {
         self.handler = handler
+        if installEventTap() {
+            Log.write("cmd-cmd event tap installed")
+        } else {
+            Log.write("cmd-cmd event tap unavailable; using NSEvent monitors")
+            installFallbackMonitors()
+        }
+    }
 
+    deinit {
+        for m in monitors { NSEvent.removeMonitor(m) }
+        if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: false) }
+        if let eventTapRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), eventTapRunLoopSource, .commonModes)
+        }
+    }
+
+    private func installFallbackMonitors() {
         let global = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] e in
             self?.handleFlags(e)
         }
@@ -73,30 +109,20 @@ final class CmdChord {
             return e
         }
         monitors = [global, local, globalKey, localKey].compactMap { $0 }
-        installEventTap()
     }
 
-    deinit {
-        for m in monitors { NSEvent.removeMonitor(m) }
-        if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: false) }
-        if let eventTapRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), eventTapRunLoopSource, .commonModes)
-        }
-    }
-
-    private func installEventTap() {
+    @discardableResult
+    private func installEventTap() -> Bool {
         let mask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
         let callback: CGEventTapCallBack = { _, type, event, userInfo in
             guard let userInfo else { return Unmanaged.passUnretained(event) }
             let chord = Unmanaged<CmdChord>.fromOpaque(userInfo).takeUnretainedValue()
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
             let flags = event.flags
-            DispatchQueue.main.async {
-                if type == .keyDown {
-                    chord.markContaminated()
-                } else if type == .flagsChanged {
-                    chord.handleFlags(keyCode: keyCode, flags: flags)
-                }
+            if type == .keyDown {
+                chord.markContaminated()
+            } else if type == .flagsChanged {
+                chord.handleFlags(keyCode: keyCode, flags: flags)
             }
             return Unmanaged.passUnretained(event)
         }
@@ -109,14 +135,14 @@ final class CmdChord {
             callback: callback,
             userInfo: ref
         ) else {
-            Log.write("cmd-cmd event tap unavailable")
-            return
+            return false
         }
         eventTap = tap
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         eventTapRunLoopSource = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+        return true
     }
 
     private func markContaminated() {
@@ -130,6 +156,7 @@ final class CmdChord {
 
     private func handleFlags(keyCode: Int, flags: CGEventFlags) {
         if state.handleFlags(keyCode: keyCode, flags: flags) {
+            Log.debug("cmd-cmd chord fired keyCode=\(keyCode) flags=0x\(String(flags.rawValue, radix: 16))")
             DispatchQueue.main.async { self.handler() }
         }
     }
@@ -151,6 +178,23 @@ final class CmdChord {
             expect(s.handleFlags(keyCode: kVK_RightCommand, flags: both), "left-held/right-tap did not fire")
             expect(!s.handleFlags(keyCode: kVK_RightCommand, flags: left), "right release fired")
             expect(s.handleFlags(keyCode: kVK_RightCommand, flags: both), "left-held second right-tap did not fire")
+        }
+
+        do {
+            var s = CmdChordStateMachine()
+            expect(s.handleFlags(keyCode: kVK_Command, flags: both), "coalesced both-command event did not fire")
+        }
+
+        do {
+            var s = CmdChordStateMachine()
+            expect(!s.handleFlags(keyCode: kVK_Command, flags: left), "left down alone fired before side-bit fallback")
+            expect(s.handleFlags(keyCode: kVK_RightCommand, flags: right), "right-side-only second event did not fire")
+        }
+
+        do {
+            var s = CmdChordStateMachine()
+            expect(!s.handleFlags(keyCode: kVK_RightCommand, flags: right), "right down alone fired before side-bit fallback")
+            expect(s.handleFlags(keyCode: kVK_Command, flags: left), "left-side-only second event did not fire")
         }
 
         do {
